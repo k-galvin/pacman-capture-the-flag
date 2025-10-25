@@ -18,14 +18,16 @@ EPSILON = 0.1  # Exploration rate
 # Team creation #
 #################
 
-def createTeam(firstIndex, secondIndex, isRed,
-               first = 'ApproximateQAgent', second = 'ApproximateQAgent'):
+def createTeam(firstIndex, secondIndex, isRed):
   """
   This function should return a list of two agents that will form the
   team, initialized using firstIndex and secondIndex as their agent
-  index numbers.
+  index numbers. The first agent is the defender, the second is the attacker.
   """
-  return [eval(first)(firstIndex), eval(second)(secondIndex)]
+  return [
+    ApproximateQAgent(firstIndex, role='defense'),
+    ApproximateQAgent(secondIndex, role='offense')
+  ]
 
 ##########
 # Agents #
@@ -35,6 +37,9 @@ class ApproximateQAgent(CaptureAgent):
   """
   A Q-Learning agent that learns weights for features.
   """
+  def __init__(self, index, role='balanced'):
+    CaptureAgent.__init__(self, index)
+    self.role = role
 
   def registerInitialState(self, gameState):
     """
@@ -52,6 +57,9 @@ class ApproximateQAgent(CaptureAgent):
     # Keep track of the last state and action
     self.lastState = None
     self.lastAction = None
+
+    # Dynamically calculate total food on opponent's side for normalization
+    self.totalOpponentFood = len(self.getFood(gameState).asList())
 
   def loadWeights(self):
     """
@@ -144,16 +152,100 @@ class ApproximateQAgent(CaptureAgent):
     """
     features = util.Counter()
     successor = self.getSuccessor(state, action)
+    myState = successor.getAgentState(self.index)
+    myPos = myState.getPosition()
+    max_maze_dist = state.data.layout.width + state.data.layout.height
 
     # Feature 1: Bias
     features['bias'] = 1.0
 
-    # Feature 2: Distance to closest food
-    foodList = self.getFood(successor).asList()
-    myPos = successor.getAgentState(self.index).getPosition()
-    if foodList:
-      minDistance = min([self.getMazeDistance(myPos, food) for food in foodList])
-      features['distanceToFood'] = float(minDistance) / (state.data.layout.width * state.data.layout.height)
+    # Feature for STOP action
+    if action == Directions.STOP:
+        features['stop'] = 1.0
+
+    # Determine if current agent is a Pacman or Ghost
+    is_pacman = myState.isPacman
+    features['isPacman'] = 1.0 if is_pacman else 0.0
+
+    # Add role-specific features
+    if self.role == 'offense':
+        features['isOffensiveAgent'] = 1.0
+    elif self.role == 'defense':
+        features['isDefensiveAgent'] = 1.0
+
+    # Score feature, normalized by total food on the map
+    if self.totalOpponentFood > 0:
+        features['score'] = float(self.getScore(successor)) / self.totalOpponentFood
+
+    # --- Features for Pacman (Offensive) ---
+    if is_pacman:
+        foodList = self.getFood(successor).asList()
+        
+        # Feature for being near winning by capturing pellets
+        features['isNearWin'] = 1.0 if len(foodList) <= 2 else 0.0
+
+        # Proximity to closest food to eat
+        if foodList:
+            minDistance = min([self.getMazeDistance(myPos, food) for food in foodList])
+            features['proximityToFood'] = 1.0 - (float(minDistance) / max_maze_dist)
+
+        # Fraction of total food pellets carried
+        if self.totalOpponentFood > 0:
+            features['fractionOfFoodCarried'] = float(myState.numCarrying) / self.totalOpponentFood
+
+        # Proximity to home side (for returning food)
+        minDistToHome = float('inf')
+        if self.red: # Red team, home is left side
+            for x in range(state.data.layout.width // 2):
+                for y in range(state.data.layout.height):
+                    if not state.hasWall(x, y):
+                        dist = self.getMazeDistance(myPos, (x, y))
+                        if dist is not None and dist < minDistToHome:
+                            minDistToHome = dist
+        else: # Blue team, home is right side
+            for x in range(state.data.layout.width // 2, state.data.layout.width):
+                for y in range(state.data.layout.height):
+                    if not state.hasWall(x, y):
+                        dist = self.getMazeDistance(myPos, (x, y))
+                        if dist is not None and dist < minDistToHome:
+                            minDistToHome = dist
+        if minDistToHome != float('inf'):
+            features['proximityToHome'] = 1.0 - (float(minDistToHome) / max_maze_dist)
+
+        # Distance to nearest active (non-scared) ghost opponent
+        minActiveGhostDistance = float('inf')
+        # Proximity to nearest scared ghost opponent
+        minScaredGhostDistance = float('inf')
+
+        for opponentIndex in self.getOpponents(successor):
+            opponentState = successor.getAgentState(opponentIndex)
+            if not opponentState.isPacman and opponentState.getPosition() is not None: # Opponent is a Ghost
+                dist = self.getMazeDistance(myPos, opponentState.getPosition())
+                if dist is not None:
+                    if opponentState.scaredTimer == 0: # Active Ghost
+                        if dist < minActiveGhostDistance:
+                            minActiveGhostDistance = dist
+                    else: # Scared Ghost
+                        if dist < minScaredGhostDistance:
+                            minScaredGhostDistance = dist
+
+        if minActiveGhostDistance != float('inf'):
+            features['distanceToActiveGhost'] = float(minActiveGhostDistance) / max_maze_dist # Larger is better
+        if minScaredGhostDistance != float('inf'):
+            features['proximityToScaredGhost'] = 1.0 - (float(minScaredGhostDistance) / max_maze_dist)
+
+    # --- Features for Ghost (Defensive) ---
+    else: # is a Ghost
+        # Proximity to nearest invading Pacman opponent
+        minInvaderDistance = float('inf')
+        for opponentIndex in self.getOpponents(successor):
+            opponentState = successor.getAgentState(opponentIndex)
+            if opponentState.isPacman and opponentState.getPosition() is not None: # Opponent is a Pacman (invader)
+                dist = self.getMazeDistance(myPos, opponentState.getPosition())
+                if dist is not None and dist < minInvaderDistance:
+                    minInvaderDistance = dist
+        if minInvaderDistance != float('inf'):
+            features['proximityToInvader'] = 1.0 - (float(minInvaderDistance) / max_maze_dist)
 
     return features
 
@@ -174,15 +266,71 @@ class ApproximateQAgent(CaptureAgent):
       Calculate the reward for a transition.
       """
       reward = 0
-      myPos = state.getAgentState(self.index).getPosition()
-      nextPos = nextState.getAgentState(self.index).getPosition()
+      myState = state.getAgentState(self.index)
+      nextStateMyState = nextState.getAgentState(self.index)
+      nextPos = nextStateMyState.getPosition()
+
+      # Small penalty for each step to encourage efficiency
+      reward -= 0.01
 
       # Reward for eating food
       if self.getFood(state)[int(nextPos[0])][int(nextPos[1])]:
-          reward += 1.0
+          reward += 0.2
 
-      # Small penalty for each step to encourage efficiency
-      reward -= 0.1
+      # Reward for returning food to home side
+      if myState.isPacman and not nextStateMyState.isPacman: # Was Pacman, now a ghost (returned home)
+          if self.totalOpponentFood > 0:
+              reward += 0.7 * (myState.numCarrying / self.totalOpponentFood)
+
+      # Penalty for being eaten by an opponent
+      if not nextStateMyState.isPacman and myState.isPacman and nextPos == state.getInitialAgentPosition(self.index):
+          reward -= 1.0 # This is the worst outcome, so keep it as a strong penalty
+
+      # Reward for eating a scared opponent
+      for opponentIndex in self.getOpponents(nextState):
+          opponentState = nextState.getAgentState(opponentIndex)
+          if not opponentState.isPacman and opponentState.scaredTimer > 0 and nextPos == opponentState.getPosition():
+              reward += 0.7
+
+      # --- Proximity Rewards/Penalties ---
+      # Get distances to opponents in the next state
+      minActiveGhostDistance = float('inf')
+      minScaredGhostDistance = float('inf')
+      minInvaderDistance = float('inf')
+
+      for opponentIndex in self.getOpponents(nextState):
+          opponentState = nextState.getAgentState(opponentIndex)
+          if opponentState.getPosition() is not None:
+              dist = self.getMazeDistance(nextPos, opponentState.getPosition())
+              if dist is not None:
+                  if opponentState.isPacman: # Opponent is an invader
+                      if dist < minInvaderDistance:
+                          minInvaderDistance = dist
+                  else: # Opponent is a Ghost
+                      if opponentState.scaredTimer == 0: # Active Ghost
+                          if dist < minActiveGhostDistance:
+                              minActiveGhostDistance = dist
+                      else: # Scared Ghost
+                          if dist < minScaredGhostDistance:
+                              minScaredGhostDistance = dist
+
+      # For Pacman:
+      if nextStateMyState.isPacman:
+          # Penalty for being close to active ghosts (Temporarily disabled to encourage exploration)
+          # if minActiveGhostDistance <= 2:
+          #     reward -= 0.8 * (1 - (minActiveGhostDistance / 2.0))
+          # Reward for being close to scared ghosts
+          if minScaredGhostDistance <= 2:
+              reward += 0.5 * (1 - (minScaredGhostDistance / 2.0))
+
+      # For Ghost:
+      else: # is a Ghost
+          # Reward for being close to invaders
+          if minInvaderDistance <= 2:
+              reward += 0.5 * (1 - (minInvaderDistance / 2.0))
+
+      # Ensure reward stays strictly within [-1, 1]
+      reward = max(-1.0, min(1.0, reward))
 
       return reward
 
