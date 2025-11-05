@@ -11,9 +11,10 @@ import json
 
 TRAINING = True
 WEIGHT_PATH = 'weights_KATE.json'
-ALPHA = 0.1  # Learning rate
+ALPHA = 0.005  # Learning rate
 DISCOUNT = 0.9  # Discount factor
-EPSILON = 0.1  # Exploration rate
+EPSILON = 0.05  # Exploration rate
+EPSILON_DECAY = 0.9995 # Epsilon decay factor
 
 #################
 # Team creation #
@@ -126,7 +127,9 @@ class ApproximateQAgent(CaptureAgent):
       elif q_val == max_q:
         best_actions.append(action)
 
-    return random.choice(best_actions) if best_actions else None
+    if not best_actions:
+        return random.choice(legalActions)
+    return random.choice(best_actions)
 
   def chooseAction(self, gameState):
     """
@@ -146,6 +149,9 @@ class ApproximateQAgent(CaptureAgent):
 
     self.lastState = gameState
     self.lastAction = action
+
+    if TRAINING:
+        self.epsilon = max(0.01, self.epsilon * EPSILON_DECAY)
 
     return action
 
@@ -178,7 +184,7 @@ class ApproximateQAgent(CaptureAgent):
 
       # Reward for eating food
       if len(self.getFood(nextState).asList()) < len(self.getFood(state).asList()):
-          reward += 0.1
+          reward += 1 / self.totalFood
 
       # Penalty for being eaten
       myState = state.getAgentState(self.index)
@@ -193,6 +199,7 @@ class ApproximateQAgent(CaptureAgent):
     """
     Update weights based on the transition.
     """
+    reward /= 10.0 # Normalize the reward
     features = self.getFeatures(state, action)
     old_value = self.getQValue(state, action)
     future_value = self.computeValueFromQValues(nextState)
@@ -201,9 +208,11 @@ class ApproximateQAgent(CaptureAgent):
     if difference > 0:
         for feature, value in features.items():
           self.weights_positive[feature] += self.alpha * difference * value
+          self.weights_positive[feature] = max(-1.0, min(1.0, self.weights_positive[feature]))
     else:
         for feature, value in features.items():
           self.weights_negative[feature] += self.alpha * difference * value
+          self.weights_negative[feature] = max(-1.0, min(1.0, self.weights_negative[feature]))
 
   def final(self, state):
     "Called at the end of each game."
@@ -231,47 +240,6 @@ class OffensiveAgent(ApproximateQAgent):
       minDistance = min([self.getMazeDistance(myPos, food) for food in foodList])
       features['distanceToFood'] = float(minDistance) / max_maze_dist
 
-    # Ghost features
-    enemies = [successor.getAgentState(i) for i in self.getOpponents(successor)]
-    ghosts = [a for a in enemies if not a.isPacman and a.getPosition() != None]
-    
-    scared_ghosts = [g for g in ghosts if g.scaredTimer > 0]
-    active_ghosts = [g for g in ghosts if g.scaredTimer == 0]
-
-    if len(active_ghosts) > 0:
-        dists = [self.getMazeDistance(myPos, a.getPosition()) for a in active_ghosts]
-        min_dist = min(dists)
-        if min_dist <= 5:
-            features['distanceToGhost'] = float(min_dist) / max_maze_dist
-
-    if len(scared_ghosts) > 0:
-        dists = [self.getMazeDistance(myPos, a.getPosition()) for a in scared_ghosts]
-        min_dist = min(dists)
-        features['distanceToScaredGhost'] = float(min_dist) / max_maze_dist
-        if min_dist <= 5:
-            features['scaredGhost'] = 1.0
-
-    # Carrying food feature
-    features['isCarryingFood'] = 1.0 if myState.numCarrying > 0 else 0.0
-
-    # Distance to home feature
-    if myState.numCarrying > 0:
-        features['distanceToHome'] = float(self.getMazeDistance(myPos, self.start)) / max_maze_dist
-
-    # Power capsule feature
-    capsules = self.getCapsules(successor)
-    if len(capsules) > 0:
-        minDistance = min([self.getMazeDistance(myPos, c) for c in capsules])
-        features['distanceToPowerCapsule'] = float(minDistance) / max_maze_dist
-
-    # Closest food feature
-    if len(foodList) > 0:
-        myPos_current = state.getAgentState(self.index).getPosition()
-        minDistance_current = min([self.getMazeDistance(myPos_current, food) for food in self.getFood(state).asList()])
-        minDistance_successor = min([self.getMazeDistance(myPos, food) for food in foodList])
-        if minDistance_successor < minDistance_current:
-            features['closestFood'] = 1.0
-
     return features
 
   def getReward(self, state, action, nextState):
@@ -291,14 +259,7 @@ class OffensiveAgent(ApproximateQAgent):
     # Penalty for being eaten
     if myState.isPacman and not nextMyState.isPacman:
         if nextMyState.getPosition() == self.start:
-            reward -= 1.0
-            
-    # Reward for eating a scared ghost
-    for i in self.getOpponents(state): 
-      enemy = state.getAgentState(i)
-      nextEnemy = nextState.getAgentState(i)
-      if enemy.scaredTimer > 0 and nextEnemy.getPosition() == state.getInitialAgentPosition(i):
-        reward += 1.0 
+            reward -= 0.5
             
     return reward
 
@@ -330,11 +291,19 @@ class DefensiveAgent(ApproximateQAgent):
     reward = ApproximateQAgent.getReward(self, state, action, nextState)
 
     # Reward for killing an invader
-    enemies = [state.getAgentState(i) for i in self.getOpponents(state)]
-    nextEnemies = [nextState.getAgentState(i) for i in self.getOpponents(nextState)]
-    
-    for enemy, nextEnemy in zip(enemies, nextEnemies):
+    for i in self.getOpponents(state):
+        enemy = state.getAgentState(i)
+        nextEnemy = nextState.getAgentState(i)
         if enemy.isPacman and not nextEnemy.isPacman: # Pacman was eaten
-            reward += 1.0
-            
+            reward += 0.5
+
+    # Penalty for invader getting past
+    for i in self.getOpponents(nextState):
+        enemy = nextState.getAgentState(i)
+        if enemy.isPacman and enemy.getPosition() is not None:
+            prevEnemy = state.getAgentState(i)
+            if prevEnemy.getPosition() is not None:
+                if self.getMazeDistance(self.start, enemy.getPosition()) < self.getMazeDistance(self.start, prevEnemy.getPosition()):
+                    reward -= 0.1
+
     return reward
