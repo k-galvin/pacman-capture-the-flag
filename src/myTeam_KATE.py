@@ -50,6 +50,7 @@ class ApproximateQAgent(CaptureAgent):
     self.epsilon = EPSILON
     self.lastState = None
     self.lastAction = None
+    self.lastChosenAction = None
     self.episodesSoFar = 0
 
   def registerInitialState(self, gameState):
@@ -151,6 +152,7 @@ class ApproximateQAgent(CaptureAgent):
 
     self.lastState = gameState
     self.lastAction = action
+    self.lastChosenAction = action
 
     if TRAINING:
         self.epsilon = max(0.01, self.epsilon * EPSILON_DECAY)
@@ -271,6 +273,7 @@ class OffensiveAgent(ApproximateQAgent):
 
     if len(foodList) > 0:
       minDistance = min([self.getMazeDistance(myPos, food) for food in foodList])
+      features['distanceToFood'] = float(minDistance) / max_maze_dist
     # Scared feature
     if myState.scaredTimer > 0:
         features['isScared'] = 1.0
@@ -285,9 +288,21 @@ class OffensiveAgent(ApproximateQAgent):
 
     # Carrying feature
     features['numCarrying'] = float(myState.numCarrying) / self.totalFood
+    if myState.numCarrying > 0:
+        features['distanceToStart'] = float(self.getMazeDistance(myPos, self.start)) / max_maze_dist
 
     # Time remaining feature
     features['timeRemaining'] = float(state.data.timeleft) / (4 * 300)
+
+    # Ghost proximity feature
+    opponents = self.getOpponents(successor)
+    visible_ghosts = [o for o in opponents if not successor.getAgentState(o).isPacman and successor.getAgentState(o).getPosition() is not None and successor.getAgentState(o).scaredTimer == 0]
+    if len(visible_ghosts) > 0:
+        ghost_dists = [self.getMazeDistance(myPos, successor.getAgentState(o).getPosition()) for o in visible_ghosts]
+        if len(ghost_dists) > 0:
+            min_ghost_dist = min(ghost_dists)
+            if min_ghost_dist <= 5:
+                features['ghostDistance'] = 1.0 / (min_ghost_dist + 1.0)
 
     return features
 
@@ -309,7 +324,6 @@ class OffensiveAgent(ApproximateQAgent):
     if myState.isPacman and not nextMyState.isPacman:
         if nextMyState.getPosition() == self.start:
             reward -= 0.5
-            
     return reward
 
 class DefensiveAgent(ApproximateQAgent):
@@ -342,6 +356,14 @@ class DefensiveAgent(ApproximateQAgent):
 
     # Time remaining feature
     features['timeRemaining'] = float(state.data.timeleft) / (4 * 300)
+
+    if action == game.Directions.STOP:
+        features['stopAction'] = 1.0
+
+    if self.lastChosenAction is not None:
+        reverse = game.Directions.REVERSE[self.lastChosenAction]
+        if action == reverse:
+            features['reverseAction'] = 1.0
 
     return features
 
