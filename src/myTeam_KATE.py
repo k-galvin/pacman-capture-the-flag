@@ -13,8 +13,9 @@ TRAINING = True
 WEIGHT_PATH = 'weights_KATE.json'
 ALPHA = 0.005  # Learning rate
 DISCOUNT = 0.9  # Discount factor
-EPSILON = 0.05  # Exploration rate
+EPSILON = 0.15  # Exploration rate
 EPSILON_DECAY = 0.9995 # Epsilon decay factor
+START_PUSH_EPISODES = 20 # Number of initial episodes to provide a push away from start
 
 #################
 # Team creation #
@@ -49,6 +50,7 @@ class ApproximateQAgent(CaptureAgent):
     self.epsilon = EPSILON
     self.lastState = None
     self.lastAction = None
+    self.episodesSoFar = 0
 
   def registerInitialState(self, gameState):
     """
@@ -193,13 +195,32 @@ class ApproximateQAgent(CaptureAgent):
           if nextMyState.getPosition() == self.start:
               reward -= 1.0
 
+      # Reward for moving away from start at the beginning of the game
+      if TRAINING and self.episodesSoFar < START_PUSH_EPISODES:
+          myState = state.getAgentState(self.index)
+          nextMyState = nextState.getAgentState(self.index)
+          current_dist_to_start = self.getMazeDistance(myState.getPosition(), self.start)
+          next_dist_to_start = self.getMazeDistance(nextMyState.getPosition(), self.start)
+
+          if next_dist_to_start > current_dist_to_start:
+              reward += 1 # Small positive reward for moving away
+          elif next_dist_to_start < current_dist_to_start:
+              reward -= 1 # Small penalty for moving closer to start
+
+      # Penalty for being scared
+      if nextMyState.scaredTimer > 0:
+          reward -= 0.1
+
+      # Reward for eating a power capsule
+      if len(self.getCapsules(nextState)) < len(self.getCapsules(state)):
+          reward += 0.5
+
       return reward
 
   def update(self, state, action, nextState, reward):
     """
     Update weights based on the transition.
     """
-    reward /= 10.0 # Normalize the reward
     features = self.getFeatures(state, action)
     old_value = self.getQValue(state, action)
     future_value = self.computeValueFromQValues(nextState)
@@ -216,6 +237,7 @@ class ApproximateQAgent(CaptureAgent):
 
   def final(self, state):
     "Called at the end of each game."
+    self.episodesSoFar += 1
     if TRAINING:
       self.saveWeights()
       print("Weights saved.")
@@ -232,13 +254,40 @@ class OffensiveAgent(ApproximateQAgent):
     myPos = myState.getPosition()
     max_maze_dist = state.data.layout.width + state.data.layout.height
 
+    # Check if we should be on defense
+    enemies = [successor.getAgentState(i) for i in self.getOpponents(successor)]
+    invaders = [a for a in enemies if a.isPacman and a.getPosition() != None]
+    if not myState.isPacman and len(invaders) > 0:
+        # Use defensive features
+        features['numInvaders'] = float(len(invaders)) / self.numOpponents
+        dists = [self.getMazeDistance(myPos, a.getPosition()) for a in invaders]
+        features['invaderDistance'] = float(min(dists)) / max_maze_dist
+        features['onDefense'] = 1.0
+        return features
+
     # Food features
     foodList = self.getFood(successor).asList()
     features['successorScore'] = -float(len(foodList)) / self.totalFood
 
     if len(foodList) > 0:
       minDistance = min([self.getMazeDistance(myPos, food) for food in foodList])
-      features['distanceToFood'] = float(minDistance) / max_maze_dist
+    # Scared feature
+    if myState.scaredTimer > 0:
+        features['isScared'] = 1.0
+    else:
+        features['isScared'] = 0.0
+
+    # Capsule feature
+    capsules = self.getCapsules(successor)
+    if len(capsules) > 0:
+        minDistance = min([self.getMazeDistance(myPos, c) for c in capsules])
+        features['distanceToCapsule'] = float(minDistance) / max_maze_dist
+
+    # Carrying feature
+    features['numCarrying'] = float(myState.numCarrying) / self.totalFood
+
+    # Time remaining feature
+    features['timeRemaining'] = float(state.data.timeleft) / (4 * 300)
 
     return features
 
@@ -284,6 +333,15 @@ class DefensiveAgent(ApproximateQAgent):
 
     # On defense feature
     features['onDefense'] = 1.0 if not myState.isPacman else 0.0
+
+    # Scared feature
+    if myState.scaredTimer > 0:
+        features['isScared'] = 1.0
+    else:
+        features['isScared'] = 0.0
+
+    # Time remaining feature
+    features['timeRemaining'] = float(state.data.timeleft) / (4 * 300)
 
     return features
 
