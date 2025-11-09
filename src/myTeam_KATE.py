@@ -271,9 +271,6 @@ class OffensiveAgent(ApproximateQAgent):
     foodList = self.getFood(successor).asList()
     features['successorScore'] = -float(len(foodList)) / self.totalFood
 
-    if len(foodList) > 0:
-      minDistance = min([self.getMazeDistance(myPos, food) for food in foodList])
-      features['distanceToFood'] = float(minDistance) / max_maze_dist
     # Scared feature
     if myState.scaredTimer > 0:
         features['isScared'] = 1.0
@@ -311,7 +308,7 @@ class OffensiveAgent(ApproximateQAgent):
 
     # Reward for eating food
     if len(self.getFood(nextState).asList()) < len(self.getFood(state).asList()):
-        reward += 0.1
+        reward += 0.5
 
     # Reward for returning food
     myState = state.getAgentState(self.index)
