@@ -6,31 +6,28 @@ import game
 import json
 from collections import defaultdict
 import os 
+import math
 
 ##################
 # Game Constants #
 ##################
 
-TRAINING = True # <--- SET TO TRUE for the training run
-# STABILIZED: Uses the simple relative path. File is saved/loaded 
-# from the directory where python capture.py is executed.
-WEIGHT_PATH = 'weights_KATE.json' 
-
-# Hyperparameters used during training (kept for reference)
-# ALPHA remains at 0.001 for stability.
-ALPHA = 0.001 
+TRAINING = False # <--- MUST BE TRUE for retraining
+# CRITICAL: MODERATE, BALANCED SETTINGS FOR STABILITY
+ALPHA = 0.05  # Moderate boost for stability
 DISCOUNT = 0.98
-EPSILON = 0.20
-EPSILON_DECAY = 0.9999
+EPSILON = 0.09 # Reduced exploration, focuses on exploiting policy
+EPSILON_DECAY = 0.9995 # Standard decay rate
 START_PUSH_EPISODES = 20
 CARRY_LIMIT = 5
 NUM_PARTICLES = 100 
 EXPLORATION_THRESHOLD = 5
 EXPLORATION_BONUS = 0.5
-
-# Reward attenuation constant: Rewards larger than this magnitude will be scaled down
-# Used to prevent sparse rewards (like +/-1.0) from overwhelming dense reward attribution.
 SPARSE_REWARD_ATTENUATION = 0.5 
+
+# Custom Constants
+MAX_MAZE_DIST = 40.0 
+WEIGHT_PATH = 'weights_KATE.json' 
 
 #################
 # Team creation #
@@ -54,12 +51,15 @@ def createTeam(firstIndex, secondIndex, isRed):
 
 class ApproximateQAgent(CaptureAgent):
   """
-  A Q-Learning agent that learns weights for features, using reward splitting.
+  A Q-Learning agent that uses a single policy (Standard Approximate Q-Learning).
+  We transition away from unstable Reward Splitting.
   """
   def __init__(self, index):
     CaptureAgent.__init__(self, index)
-    self.weights_positive = util.Counter()
-    self.weights_negative = util.Counter()
+    
+    # CRITICAL CHANGE: Use a single set of weights
+    self.weights = util.Counter() 
+    
     self.alpha = ALPHA
     self.discount = DISCOUNT
     self.epsilon = EPSILON
@@ -67,17 +67,14 @@ class ApproximateQAgent(CaptureAgent):
     self.lastAction = None
     self.lastChosenAction = None
     self.episodesSoFar = 0
-    # Tool: Exploration Function tracking
     self.action_counts = util.Counter()
     self.EXPLORATION_THRESHOLD = EXPLORATION_THRESHOLD
     self.EXPLORATION_BONUS = EXPLORATION_BONUS
-    self.isRed = None # Initialize attribute
+    self.isRed = None 
+    self.dist_cache = {} 
 
 
   def registerInitialState(self, gameState):
-    """
-    Initialize weights, parameters, and other variables.
-    """
     self.start = gameState.getAgentPosition(self.index)
     CaptureAgent.registerInitialState(self, gameState)
     self.totalFood = len(self.getFood(gameState).asList()) + len(self.getFoodYouAreDefending(gameState).asList())
@@ -85,25 +82,55 @@ class ApproximateQAgent(CaptureAgent):
     
     self.isRed = gameState.isOnRedTeam(self.index)
     
+    self.width = gameState.data.layout.width
+    self.height = gameState.data.layout.height
+    self.center_x = self.width // 2
+    
     self.loadWeights()
     
   def getTeammateIndex(self):
-      """Returns the index of the other agent on the team."""
       team_indices = self.getTeam(self.getCurrentObservation())
+      if not team_indices:
+          current_state = self.getCurrentObservation()
+          if current_state:
+              team_indices = self.getTeam(current_state)
+          else:
+              return [i for i in range(4) if i != self.index and i % 2 == self.index % 2][0]
+
       return [i for i in team_indices if i != self.index][0]
 
 
   def loadWeights(self):
     """
-    Restore full load logic. Load weights from a JSON file.
+    Loads a single set of weights. If old split weights exist, merge them.
     """
     try:
       with open(WEIGHT_PATH, 'r') as f:
-        weights = json.load(f)
-        self.weights_positive = util.Counter(weights.get('positive', {}))
-        self.weights_negative = util.Counter(weights.get('negative', {}))
+        weights_data = json.load(f)
+        
+        if 'weights' in weights_data:
+            # New format: Load single policy weights
+            self.weights = util.Counter(weights_data.get('weights', {}))
+        elif 'positive' in weights_data or 'negative' in weights_data:
+            # Old format: Merge positive and negative into a single set
+            print("Merging old reward-split weights into single policy...")
+            
+            w_pos = util.Counter(weights_data.get('positive', {}))
+            w_neg = util.Counter(weights_data.get('negative', {}))
+            
+            # CRITICAL MERGE: w_i = w_pos_i + w_neg_i
+            merged_weights = w_pos.copy()
+            for key, value in w_neg.items():
+                merged_weights[key] += value
+            self.weights = merged_weights
+            
+        else:
+             if TRAINING:
+                print("Weights file found but empty. Starting with empty weights.")
+                
       if TRAINING:
         print(f"Weights loaded from {WEIGHT_PATH}")
+        
     except (IOError, json.JSONDecodeError):
       if TRAINING:
         print("No weights file found. Starting with empty weights.")
@@ -111,19 +138,16 @@ class ApproximateQAgent(CaptureAgent):
 
   def saveWeights(self):
     """
-    Restore full save logic. Save weights to a JSON file.
+    Saves the single set of weights.
     """
-    # Convert Counter objects to dicts for JSON serialization
-    weights = {
-      'positive': dict(self.weights_positive),
-      'negative': dict(self.weights_negative)
+    weights_data = {
+      'weights': dict(self.weights)
     }
     try:
         with open(WEIGHT_PATH, 'w') as f:
-          json.dump(weights, f)
+          json.dump(weights_data, f)
         
         if TRAINING:
-            # Keep this print for confirmation
             print(f"Weights saved successfully to {WEIGHT_PATH}")
             
     except IOError as e:
@@ -133,9 +157,6 @@ class ApproximateQAgent(CaptureAgent):
 
 
   def getExplorationBonus(self, state, action):
-    """
-    Returns an exploration bonus (Optimistic Sampling). Only relevant if TRAINING is True.
-    """
     if not TRAINING:
         return 0.0
 
@@ -148,32 +169,25 @@ class ApproximateQAgent(CaptureAgent):
 
   def getQValue(self, state, action):
     """
-    Compute the Q-value for a state-action pair using reward splitting.
+    Compute the Q-value for a state-action pair using the single weight vector.
     """
     features = self.getFeatures(state, action)
-    q_positive = features * self.weights_positive
-    q_negative = features * self.weights_negative
-    q_value = q_positive + q_negative
     
-    # Exploration Bonus is only calculated if TRAINING=True
+    # CRITICAL CHANGE: Standard Q-Value calculation
+    q_value = features * self.weights
+    
     if TRAINING:
         q_value += self.getExplorationBonus(state, action)
     
     return q_value
 
   def computeValueFromQValues(self, state):
-    """
-    Returns max_action Q(state,action)
-    """
     legalActions = state.getLegalActions(self.index)
     if not legalActions:
       return 0.0
     return max([self.getQValue(state, action) for action in legalActions])
 
   def computeActionFromQValues(self, state):
-    """
-    Compute the best action to take in a state.
-    """
     legalActions = state.getLegalActions(self.index)
     if not legalActions:
       return None
@@ -192,28 +206,34 @@ class ApproximateQAgent(CaptureAgent):
     if not best_actions:
         return random.choice(legalActions)
         
-    return random.choice(best_actions) # Break ties randomly
+    return random.choice(best_actions) 
 
   def chooseAction(self, gameState):
-    """
-    Choose an action using epsilon-greedy strategy and perform weight update (only if TRAINING).
-    """
-    # 1. Update weights from the last transition if in training mode
+    myPos = gameState.getAgentPosition(self.index)
+    
+    # --- 1. Update Distance Cache ---
+    if myPos:
+        self.dist_cache['myPos'] = myPos
+        self.dist_cache['start_dist'] = self.getMazeDistance(myPos, self.start)
+        
+        teammate_pos = gameState.getAgentPosition(self.getTeammateIndex())
+        self.dist_cache['teammate_dist'] = self.getMazeDistance(myPos, teammate_pos) if teammate_pos else float('inf')
+        
+        self.cacheSpecificDistances(gameState, myPos)
+
+    # --- 2. Q-Learning Update/Action Selection ---
     if self.lastState is not None and TRAINING:
         reward = self.getReward(self.lastState, self.lastAction, gameState)
         self.update(self.lastState, self.lastAction, gameState, reward)
 
-    # 2. Select the next action
     legalActions = gameState.getLegalActions(self.index)
     action = None
     if legalActions:
-      # Epsilon-greedy exploration only happens if TRAINING is True
       if util.flipCoin(self.epsilon) and TRAINING:
-        action = random.choice(legalActions) # Exploration
+        action = random.choice(legalActions)
       else:
-        action = self.computeActionFromQValues(gameState) # Exploitation (using learned weights)
+        action = self.computeActionFromQValues(gameState)
 
-    # 3. Store current state and action for the *next* update (only relevant if TRAINING)
     if TRAINING and action is not None:
         pos = gameState.getAgentPosition(self.index)
         self.action_counts[(pos, action)] += 1
@@ -222,26 +242,21 @@ class ApproximateQAgent(CaptureAgent):
     self.lastAction = action
     self.lastChosenAction = action
 
-    # 4. Decay Epsilon (only if TRAINING)
     if TRAINING:
         self.epsilon = max(0.01, self.epsilon * EPSILON_DECAY)
 
     return action
+    
+  def cacheSpecificDistances(self, gameState, myPos):
+      """To be implemented by child classes for role-specific caching."""
+      pass
 
   def getFeatures(self, state, action):
-    """
-    Base features (only bias). Child classes must override.
-    """
     features = util.Counter()
     features['bias'] = 1.0 
-
     return features
 
   def getSuccessor(self, gameState, action):
-    """
-    Finds the next successor which is a grid position (location tuple).
-    Handles illegal "stay-put" moves.
-    """
     successor = gameState.generateSuccessor(self.index, action)
     pos = successor.getAgentState(self.index).getPosition()
     if pos != util.nearestPoint(pos):
@@ -250,74 +265,72 @@ class ApproximateQAgent(CaptureAgent):
       return successor
 
   def getReward(self, state, action, nextState):
-      """
-      Calculate the reward for a transition. This base reward is kept minimal.
-      """
       reward = 0.0
 
-      # General Penalties
       if action == game.Directions.STOP:
           reward -= 0.02 
       
       if self.lastChosenAction is not None and action == game.Directions.REVERSE[self.lastChosenAction]:
           reward -= 0.01
 
-      # Exploration Push (Only active during the first START_PUSH_EPISODES if TRAINING is True)
       if TRAINING and self.episodesSoFar < START_PUSH_EPISODES:
           myState = state.getAgentState(self.index)
           nextMyState = nextState.getAgentState(self.index)
-          current_dist_to_start = self.getMazeDistance(myState.getPosition(), self.start)
-          next_dist_to_start = self.getMazeDistance(nextMyState.getPosition(), self.start)
+          
+          myPos = myState.getPosition()
+          nextMyPos = nextMyState.getPosition()
 
-          if next_dist_to_start > current_dist_to_start:
-              reward += 0.02 
-          elif next_dist_to_start < current_dist_to_start and current_dist_to_start < 5:
-              reward -= 0.02 
+          if myPos and nextMyPos:
+              current_dist_to_start = self.getMazeDistance(myPos, self.start)
+              next_dist_to_start = self.getMazeDistance(nextMyPos, self.start)
+
+              if next_dist_to_start > current_dist_to_start:
+                  reward += 0.02 
+              elif next_dist_to_start < current_dist_to_start and current_dist_to_start < 5:
+                  reward -= 0.02 
       
       return reward
 
   def update(self, state, action, nextState, reward):
     """
-    Update weights based on the transition. Includes reward attenuation for stability.
+    CRITICAL CHANGE: Standard Q-Learning update rule applied to the single weights vector.
     """
     features = self.getFeatures(state, action)
     old_value = self.getQValue(state, action)
     future_value = self.computeValueFromQValues(nextState)
     difference = (reward + self.discount * future_value) - old_value
 
-    # --- REWARD ATTENUATION FIX ---
-    # Temporarily scale down large sparse rewards to prevent large jumps in Q-value estimation,
-    # which leads to over-attributed feature blame/credit.
+    # --- REWARD ATTENUATION ---
     if abs(reward) > SPARSE_REWARD_ATTENUATION and SPARSE_REWARD_ATTENUATION > 0:
         scaling_factor = SPARSE_REWARD_ATTENUATION / abs(reward)
         reward_attenuated = reward * scaling_factor
-        
-        # Recalculate difference using the attenuated reward
         difference = (reward_attenuated + self.discount * future_value) - old_value
 
-
-    # Determine if we are updating the defensive agent with a negative reward (i.e., food lost)
     is_defensive_agent = isinstance(self, DefensiveAgent)
+    food_defended_lost = 0
+    if is_defensive_agent:
+        food_defended_lost = len(self.getFoodYouAreDefending(state).asList()) - len(self.getFoodYouAreDefending(nextState).asList())
 
-    # Apply Reward Splitting: Update w+ if positive, w- if negative
+
+    # Standard Q-Learning Update
     for feature, value in features.items():
         if value < 0:
             continue
-            
-        if difference >= 0:
-            # Positive outcome: Update positive weights (w+)
-            self.weights_positive[feature] += self.alpha * difference * value
-            self.weights_positive[feature] = max(-1.0, min(1.0, self.weights_positive[feature]))
-        else:
-            # Negative outcome: Update negative weights (w-)
-            
-            # --- FEATURE MASKING LOGIC (Applied only to defensive agent penalties) ---
-            if is_defensive_agent and feature in ['invaderProximity_chase', 'invaderProximity_filter']:
-                 # Skip update for these features on negative outcome
+        
+        # --- AGGRESSIVE FEATURE MASKING LOGIC (Still applied for negative TD difference) ---
+        if is_defensive_agent and difference < 0:
+            # 1. Mask chasing/filter features on ANY negative outcome
+            if feature in ['invaderProximity_chase', 'chase_scaled', 'invaderProximity_filter', 'filter_scaled']:
                  continue 
-            
-            self.weights_negative[feature] += self.alpha * difference * value
-            self.weights_negative[feature] = max(-1.0, min(1.0, self.weights_negative[feature]))
+            # 2. Mask non-critical defense features if the penalty is food loss
+            if food_defended_lost > 0 and feature in ['teammateDistance', 'isGhost']:
+                 continue
+        
+        # CRITICAL: Apply update to the single weights vector
+        self.weights[feature] += self.alpha * difference * value
+        
+        # Enforce [-1, 1] constraint
+        self.weights[feature] = max(-1.0, min(1.0, self.weights[feature]))
 
   def final(self, state):
     "Called at the end of each game."
@@ -327,81 +340,77 @@ class ApproximateQAgent(CaptureAgent):
     CaptureAgent.final(self, state)
 
 class OffensiveAgent(ApproximateQAgent):
-  """
-  Agent 1: Offensive Raider, focuses on collecting food and returning home.
-  """
+  
+  def cacheSpecificDistances(self, gameState, myPos):
+      foodList = self.getFood(gameState).asList()
+      capsules = self.getCapsules(gameState)
+      
+      self.dist_cache['food_dists'] = {food: self.getMazeDistance(myPos, food) for food in foodList}
+      self.dist_cache['capsule_dists'] = {cap: self.getMazeDistance(myPos, cap) for cap in capsules}
+      
+      visible_opponents = [gameState.getAgentState(o) for o in self.getOpponents(gameState) if gameState.getAgentState(o).getPosition() is not None]
+      self.dist_cache['ghost_dists'] = {a.getPosition(): self.getMazeDistance(myPos, a.getPosition()) for a in visible_opponents if not a.isPacman}
+
   def getFeatures(self, state, action):
     features = util.Counter()
     successor = self.getSuccessor(state, action)
     myState = successor.getAgentState(self.index)
-    myPos = myState.getPosition()
+    myPos = myState.getPosition() 
     
-    # === General/Safety Features ===
+    if myPos is None: return features 
+
     features['bias'] = ApproximateQAgent.getFeatures(self, state, action)['bias']
     if action == game.Directions.STOP: features['isGoingToStop'] = 1.0
     if self.lastChosenAction is not None and action == game.Directions.REVERSE[self.lastChosenAction]: features['reverseAction'] = 1.0
         
-    teammate_index = self.getTeammateIndex()
-    teammate_state = successor.getAgentState(teammate_index)
-    teammate_pos = teammate_state.getPosition()
+    teammate_pos = successor.getAgentPosition(self.getTeammateIndex())
+    teammate_state = successor.getAgentState(self.getTeammateIndex())
+    
     if teammate_pos is not None:
         teammate_dist = self.getMazeDistance(myPos, teammate_pos)
         if teammate_dist > 0: features['teammateDistance'] = 1.0 / teammate_dist 
         features['teammateCarryingFood'] = 1.0 if teammate_state.numCarrying > 0 else 0.0
         features['teammateOnDefense'] = 1.0 if not teammate_state.isPacman else 0.0
 
-    enemies = [successor.getAgentState(i) for i in self.getOpponents(successor)]
-    invaders = [a for a in enemies if a.isPacman and a.getPosition() != None]
-    if not myState.isPacman and len(invaders) > 0:
-        return DefensiveAgent.getFeatures(self, state, action)
-
-    visible_opponents = [successor.getAgentState(o) for o in self.getOpponents(successor) if successor.getAgentState(o).getPosition() is not None]
-    threatening_ghosts = [a for a in visible_opponents if not a.isPacman and a.scaredTimer == 0]
+    threatening_ghosts = [pos for pos, dist in self.dist_cache['ghost_dists'].items() if state.getAgentState(self.getOpponents(state)[0]).scaredTimer == 0 or state.getAgentState(self.getOpponents(state)[1]).scaredTimer == 0] 
     is_threatened = len(threatening_ghosts) > 0
     
     if is_threatened:
-        ghost_dists = [self.getMazeDistance(myPos, a.getPosition()) for a in threatening_ghosts]
-        min_ghost_dist = min(ghost_dists)
+        min_ghost_dist = min([self.getMazeDistance(myPos, pos) for pos in threatening_ghosts])
         if min_ghost_dist <= 5: 
-            features['ghostProximity_threat'] = 1.0 / min_ghost_dist
+            features['ghostProximity_threat'] = 1.0 - (min_ghost_dist / 5.0)
             
-    # CRITICAL FIX 3: Disable offensive features if threatened to resolve attribution problem on death
-    if is_threatened and myState.isPacman:
-        food_active = False
-        capsule_active = False
-    else:
-        food_active = True
-        capsule_active = True
+    food_active = not (is_threatened and myState.isPacman)
+    capsule_active = food_active 
 
     # --- OFFENSIVE LOGIC ---
-    foodList = self.getFood(successor).asList()
-    if len(foodList) > 0 and food_active:
-        minDistance = min([self.getMazeDistance(myPos, food) for food in foodList])
-        if minDistance > 0: features['distanceToClosestFood'] = 1.0 / minDistance
-    if len(self.getFood(state).asList()) > len(foodList) and food_active: features['eatsFood'] = 1.0
+    
+    # 3. Food Collection (BOOSTED MAGNITUDE)
+    if food_active and self.dist_cache['food_dists']:
+        minDistance = min([self.getMazeDistance(myPos, food) for food in self.dist_cache['food_dists'].keys()])
+        if minDistance > 0: features['distanceToClosestFood'] = 5.0 / minDistance 
+    if len(self.getFood(state).asList()) > len(self.getFood(successor).asList()) and food_active: features['eatsFood'] = 1.0
             
+    # 4. Return Home Logic (BOOSTED MAGNITUDE)
     features['numCarrying'] = float(myState.numCarrying) / CARRY_LIMIT
+    features['isLoadedInvader'] = 1.0 if myState.isPacman and myState.numCarrying > 0 else 0.0
 
     should_return = myState.numCarrying >= 1 
     if should_return:
         dist_to_start = self.getMazeDistance(myPos, self.start)
-        if dist_to_start > 0: features['distanceToStart_carrying'] = 1.0 / dist_to_start 
-        else: features['distanceToStart_carrying'] = 1.0
+        if dist_to_start > 0: features['distanceToStart_carrying'] = 5.0 / dist_to_start 
+        else: features['distanceToStart_carrying'] = 5.0
             
-    scared_ghosts = [a for a in visible_opponents if a.scaredTimer > 0]
+    # 5. Scared Ghost & Capsule Logic
+    scared_ghosts = [pos for pos, dist in self.dist_cache['ghost_dists'].items() if state.getAgentState(self.getOpponents(state)[0]).scaredTimer > 0 or state.getAgentState(self.getOpponents(state)[1]).scaredTimer > 0]
     if len(scared_ghosts) > 0:
-        scared_dists = [self.getMazeDistance(myPos, a.getPosition()) for a in scared_ghosts]
-        min_scared_dist = min(scared_dists)
+        min_scared_dist = min([self.getMazeDistance(myPos, pos) for pos in scared_ghosts])
         if min_scared_dist > 0: features['scaredGhostProximity'] = 1.0 / min_scared_dist
         
-    capsules = self.getCapsules(successor)
-    if len(capsules) > 0 and capsule_active:
-        minDistance = min([self.getMazeDistance(myPos, c) for c in capsules])
+    if capsule_active and self.dist_cache['capsule_dists']:
+        minDistance = min([self.getMazeDistance(myPos, c) for c in self.dist_cache['capsule_dists'].keys()])
         if minDistance > 0: features['distanceToCapsule'] = 1.0 / minDistance
             
-    for feature in features:
-        features[feature] = max(0.0, min(1.0, features[feature]))
-
     return features
 
   def getReward(self, state, action, nextState):
@@ -412,78 +421,89 @@ class OffensiveAgent(ApproximateQAgent):
     successor = self.getSuccessor(state, action)
     myPos = state.getAgentPosition(self.index)
     successor_pos = successor.getAgentPosition(self.index)
+    
+    if myPos is None or successor_pos is None: return reward
 
-    # --- Offensive Safety/Dense Rewards ---
     threatening_ghost_indices = [g for g in self.getOpponents(state) 
         if not state.getAgentState(g).isPacman and 
            state.getAgentPosition(g) is not None and 
            self.getMazeDistance(myPos, state.getAgentPosition(g)) <= 5]
     is_threatened = len(threatening_ghost_indices) > 0
     
+    # 1. Return Home Incentive 
     if myState.numCarrying >= 2 or (myState.numCarrying >= 1 and is_threatened):
         current_dist = self.getMazeDistance(myPos, self.start)
         next_dist = self.getMazeDistance(successor_pos, self.start)
-        if next_dist < current_dist: reward += 0.2 # Dense reward for returning home
+        if next_dist < current_dist: reward += 0.5 
         
+    # 2. Food Chasing Incentive (BOOSTED)
     if myState.numCarrying == 0:
         foodList = self.getFood(state).asList()
         if foodList:
             current_min_dist = min([self.getMazeDistance(myPos, food) for food in foodList])
             next_min_dist = min([self.getMazeDistance(successor_pos, food) for food in foodList])
-            if next_min_dist < current_min_dist: reward += 0.1 # Dense reward for chasing food
-
+            reward_boost = 0.25 if next_min_dist < current_min_dist else 0.0 
+            reward += reward_boost
+            
+    # 3. Fleeing Threat
     if is_threatened and myState.isPacman:
         closest_ghost_idx = min(threatening_ghost_indices, key=lambda g: self.getMazeDistance(myPos, state.getAgentPosition(g)))
         closest_ghost_pos = state.getAgentPosition(closest_ghost_idx)
         if closest_ghost_pos:
             current_ghost_dist = self.getMazeDistance(myPos, closest_ghost_pos)
             next_ghost_dist = self.getMazeDistance(successor_pos, closest_ghost_pos)
-            if next_ghost_dist > current_ghost_dist: reward += 0.5 # Flee reward
+            if next_ghost_dist > current_ghost_dist: reward += 0.5 
 
     # --- Sparse Achievement Rewards ---
     if len(self.getFood(nextState).asList()) < len(self.getFood(state).asList()):
-        reward += 0.5 # Reduced eat food reward (sparse positive)
+        reward += 0.5 
         
     if len(self.getCapsules(nextState)) < len(self.getCapsules(state)):
-        reward += 0.4 # Reduced capsule reward
+        reward += 0.4 
 
+    # 4. Deposit Food Reward (CRITICAL: INCREASED FLAT BONUS)
     if myState.isPacman and not nextMyState.isPacman:
         if myState.numCarrying > 0:
+            reward += 1.5 
             reward += myState.numCarrying * 0.5 
             
-    # CRITICAL FIX: Reduced death penalty to half the max penalty
+    # 5. Death Penalty (MAXIMUM PENALTY)
     if myState.isPacman and not nextMyState.isPacman and nextMyState.getPosition() == self.start:
-        reward -= 0.5 
+        reward -= 1.0 
 
     return max(-1.0, min(1.0, reward)) 
 
 class DefensiveAgent(ApproximateQAgent):
-  """
-  Agent 2: Defensive Sentinel, focuses on intercepting invaders, using a Particle Filter.
-  """
   
   def registerInitialState(self, gameState):
       ApproximateQAgent.registerInitialState(self, gameState)
-      # Particle Filter initialization code...
       walls = gameState.getWalls()
-      width = gameState.data.layout.width
-      height = gameState.data.layout.height
-      center_x = width // 2
+      
       if self.isRed: 
-          opponent_start_x = center_x
-          opponent_end_x = width 
+          opponent_start_x = self.center_x + 1
+          opponent_end_x = self.width 
       else:
           opponent_start_x = 0
-          opponent_end_x = center_x + 1 
+          opponent_end_x = self.center_x 
+
       self.legalPositions = []
       for x in range(opponent_start_x, opponent_end_x):
-          for y in range(1, height - 1):
+          for y in range(1, self.height - 1):
               if not walls[x][y]:
                   self.legalPositions.append((x, y))
+                  
       self.beliefs = {}
       for oppIndex in self.getOpponents(gameState):
           self.beliefs[oppIndex] = self.initialize_uniform_belief()
       self.lastNoisyDistances = None
+
+      self.defensive_food_pos = self.getFoodYouAreDefending(gameState).asList()
+      
+      self.patrol_points = []
+      patrol_x = self.center_x - 1 if self.isRed else self.center_x + 1
+      for y in [6, 7, 8, 9]:
+          if not gameState.hasWall(patrol_x, y): self.patrol_points.append((patrol_x, y))
+
 
   def initialize_uniform_belief(self):
       belief = util.Counter()
@@ -492,9 +512,7 @@ class DefensiveAgent(ApproximateQAgent):
       for p in self.legalPositions: belief[p] = prob
       return belief
       
-  # Placeholder for actual Particle Filter logic (Elapse and Observe)
   def elapse_time(self, oppIndex, gameState): 
-      # Simplified elapse time logic for clean paste
       newBelief = util.Counter()
       currentBelief = self.beliefs[oppIndex]
       walls = gameState.getWalls()
@@ -507,13 +525,18 @@ class DefensiveAgent(ApproximateQAgent):
                   next_x, next_y = int(pos[0] + dx), int(pos[1] + dy)
                   nextPos = (next_x, next_y)
                   
+                  if self.isRed and next_x <= self.center_x - 1: 
+                      continue
+                  if not self.isRed and next_x >= self.center_x: 
+                      continue
+                  
                   if nextPos == pos and not walls[pos[0]][pos[1]]:
                       possible_successors.append(nextPos)
                   elif nextPos != pos and nextPos in self.legalPositions:
                       possible_successors.append(nextPos)
               
               unique_successors = list(set(possible_successors))
-              if not unique_successors: unique_successors = [pos] # Stay if nowhere to go
+              if not unique_successors: unique_successors = [pos] 
               
               transition_prob = 1.0 / len(unique_successors)
               for nextPos in unique_successors:
@@ -526,8 +549,12 @@ class DefensiveAgent(ApproximateQAgent):
           self.beliefs[oppIndex] = self.initialize_uniform_belief()
       
   def observe(self, oppIndex, gameState): 
-      # Simplified observe logic for clean paste
-      if gameState.getAgentPosition(oppIndex) is not None: return
+      if gameState.getAgentPosition(oppIndex) is not None: 
+          pos = gameState.getAgentPosition(oppIndex)
+          newBelief = util.Counter()
+          newBelief[pos] = 1.0
+          self.beliefs[oppIndex] = newBelief
+          return
           
       noisyDistance = gameState.getAgentDistances()[oppIndex]
       currentBelief = self.beliefs[oppIndex]
@@ -555,11 +582,11 @@ class DefensiveAgent(ApproximateQAgent):
       best_pos = None
       for pos, prob in belief.items():
           if prob > max_prob: max_prob = prob; best_pos = pos
-      if max_prob > 0.001: return best_pos
+      
+      if max_prob > 0.001: return best_pos 
       return None
       
   def chooseAction(self, gameState):
-      # 1. Update Particle Filter beliefs
       for oppIndex in self.getOpponents(gameState):
           oppState = gameState.getAgentState(oppIndex)
           if oppState.isPacman or gameState.getAgentPosition(oppIndex) is None: 
@@ -567,8 +594,29 @@ class DefensiveAgent(ApproximateQAgent):
               self.observe(oppIndex, gameState)
           else:
               self.beliefs[oppIndex] = self.initialize_uniform_belief()
-      # 2. Proceed with Q-Learning update and action selection
+              
       return ApproximateQAgent.chooseAction(self, gameState)
+
+  def cacheSpecificDistances(self, gameState, myPos):
+      
+      enemies = [gameState.getAgentState(i) for i in self.getOpponents(gameState)]
+      invaders = [a.getPosition() for a in enemies if a.isPacman and a.getPosition() != None]
+      self.dist_cache['invader_dists'] = {pos: self.getMazeDistance(myPos, pos) for pos in invaders}
+      
+      estimated_targets = []
+      if len(invaders) == 0:
+          for oppIndex in self.getOpponents(gameState):
+              est_pos = self.get_estimated_position(oppIndex)
+              if est_pos is not None and self.getMazeDistance(est_pos, self.start) < self.getMazeDistance(self.start, gameState.getInitialAgentPosition(oppIndex)):
+                  estimated_targets.append(est_pos)
+      self.dist_cache['filter_dists'] = {pos: self.getMazeDistance(myPos, pos) for pos in estimated_targets}
+
+      self.dist_cache['patrol_dists'] = {p: self.getMazeDistance(myPos, p) for p in self.patrol_points}
+      
+      if self.defensive_food_pos:
+          self.dist_cache['min_defensive_food_dist'] = min([self.getMazeDistance(myPos, food) for food in self.defensive_food_pos])
+      else:
+          self.dist_cache['min_defensive_food_dist'] = float('inf')
 
 
   def getFeatures(self, state, action):
@@ -577,59 +625,56 @@ class DefensiveAgent(ApproximateQAgent):
     myState = successor.getAgentState(self.index)
     myPos = myState.getPosition()
     
-    # === General/Coordination Features ===
+    if myPos is None: return features 
+
     features['bias'] = ApproximateQAgent.getFeatures(self, state, action)['bias']
     if action == game.Directions.STOP: features['isGoingToStop'] = 1.0
     if self.lastChosenAction is not None and action == game.Directions.REVERSE[self.lastChosenAction]: features['reverseAction'] = 1.0
         
-    teammate_index = self.getTeammateIndex()
-    teammate_state = successor.getAgentState(teammate_index)
-    teammate_pos = teammate_state.getPosition()
+    teammate_pos = successor.getAgentPosition(self.getTeammateIndex())
+    teammate_state = successor.getAgentState(self.getTeammateIndex())
+    
     if teammate_pos is not None:
         teammate_dist = self.getMazeDistance(myPos, teammate_pos)
         if teammate_dist > 0: features['teammateDistance'] = 1.0 / teammate_dist 
         features['teammateIsPacman'] = 1.0 if teammate_state.isPacman else 0.0
 
     # 1. Opponent/Invader Features
-    enemies = [successor.getAgentState(i) for i in self.getOpponents(successor)]
-    invaders = [a for a in enemies if a.isPacman and a.getPosition() != None]
+    invaders = self.dist_cache['invader_dists']
     features['numInvaders'] = float(len(invaders)) 
     
     if len(invaders) > 0:
-      dists = [self.getMazeDistance(myPos, a.getPosition()) for a in invaders]
-      min_dist = min(dists)
-      if min_dist > 0: features['invaderProximity_chase'] = 1.0 / min_dist
+      min_dist = min([self.getMazeDistance(myPos, pos) for pos in invaders.keys()])
+      if min_dist > 0: 
+          features['chase_scaled'] = 1.0 - (min_dist / MAX_MAZE_DIST) 
+          features['invaderProximity_chase'] = 1.0 / min_dist 
     
-    estimated_targets = []
-    if len(invaders) == 0:
-        for oppIndex in self.getOpponents(state):
-            if state.getAgentPosition(oppIndex) is None: 
-                est_pos = self.get_estimated_position(oppIndex)
-                if est_pos is not None: estimated_targets.append(est_pos)
-
-        if len(estimated_targets) > 0:
-            min_est_dist = min([self.getMazeDistance(myPos, p) for p in estimated_targets])
-            if min_est_dist > 0: features['invaderProximity_filter'] = 1.0 / min_est_dist
-
-    # 2. Status Features
+    # 2. Inferred Target Features
+    estimated_targets = self.dist_cache['filter_dists']
+    if len(invaders) == 0 and len(estimated_targets) > 0:
+        min_est_dist = min([self.getMazeDistance(myPos, pos) for pos in estimated_targets.keys()])
+        
+        if min_est_dist > 0: 
+            features['filter_scaled'] = 1.0 - (min_est_dist / MAX_MAZE_DIST)
+            features['invaderProximity_filter'] = 1.0 / min_est_dist 
+            
+    # 3. Status Features
     features['isGhost'] = 1.0 if not myState.isPacman else 0.0 
     features['isScared'] = 1.0 if myState.scaredTimer > 0 else 0.0 
+    
+    # 4. Defensive Food Proximity (Critical for food loss attribution)
+    min_food_dist = self.getMazeDistance(myPos, min(self.defensive_food_pos, key=lambda p: self.getMazeDistance(myPos, p)))
+    if min_food_dist <= 5:
+         features['nearDefensiveFood'] = 1.0 - (min_food_dist / 5.0) 
             
-    # 3. Patrolling (Refined)
-    width = state.data.layout.width
-    center_x = width // 2
-    patrol_x = center_x - 1 if self.isRed else center_x + 1
-    patrol_points = []
-    for y in [1, 2, 6, 7, 8, 9, 13, 14]:
-        if not state.hasWall(patrol_x, y): patrol_points.append((patrol_x, y))
-
-    if len(invaders) == 0 and features.get('invaderProximity_filter', 0) == 0 and len(patrol_points) > 0:
-        min_patrol_dist = min([self.getMazeDistance(myPos, p) for p in patrol_points])
-        if min_patrol_dist > 0: features['distanceToPatrolPoint'] = 1.0 / min_patrol_dist
+    # 5. Patrolling (Binary/Bottleneck)
+    if len(invaders) == 0 and len(estimated_targets) == 0 and self.patrol_points:
+        if myPos in self.patrol_points:
+            features['atPatrolBottleneck'] = 1.0 
+        else:
+            min_patrol_dist = min([self.getMazeDistance(myPos, p) for p in self.patrol_points])
+            if min_patrol_dist > 0: features['distanceToPatrolPoint'] = 1.0 / min_patrol_dist
         
-    for feature in features:
-        features[feature] = max(0.0, min(1.0, features[feature]))
-
     return features
 
   def getReward(self, state, action, nextState):
@@ -638,47 +683,42 @@ class DefensiveAgent(ApproximateQAgent):
     myState = state.getAgentState(self.index)
     successor = self.getSuccessor(state, action)
     
-    # --- Patrol Dense Reward ---
-    width = state.data.layout.width
-    center_x = width // 2
-    patrol_x = center_x - 1 if self.isRed else center_x + 1
-    patrol_points_list = []
-    for y in [1, 2, 6, 7, 8, 9, 13, 14]:
-        if not state.hasWall(patrol_x, y): patrol_points_list.append((patrol_x, y))
-             
-    if (len(patrol_points_list) > 0 and 
-        len([a for a in self.getOpponents(state) if state.getAgentState(a).isPacman]) == 0):
+    # --- Patrol Dense Reward (Low priority) ---
+    if (self.patrol_points and len([a for a in self.getOpponents(state) if state.getAgentState(a).isPacman]) == 0):
         
-        current_min_dist = min([self.getMazeDistance(myState.getPosition(), p) for p in patrol_points_list])
-        next_min_dist = min([self.getMazeDistance(successor.getAgentPosition(self.index), p) for p in patrol_points_list])
+        myPos = myState.getPosition()
+        successor_pos = successor.getAgentPosition(self.index)
         
-        # CRITICAL FIX 2: Increased dense patrol reward to 0.5
-        if next_min_dist < current_min_dist: reward += 0.5 
-        
+        if myPos and successor_pos:
+            current_min_dist = min([self.getMazeDistance(myPos, p) for p in self.patrol_points])
+            next_min_dist = min([self.getMazeDistance(successor_pos, p) for p in self.patrol_points])
+            
+            if next_min_dist < current_min_dist: reward += 0.05 
+            elif successor_pos in self.patrol_points and successor_pos != myPos: reward += 0.1 
+            
     # === Coordination/Chasing Rewards ===
-    teammate_index = self.getTeammateIndex()
-    teammate_state = state.getAgentState(teammate_index)
-    # CRITICAL FIX 2: Increased teammate protection reward
+    teammate_state = state.getAgentState(self.getTeammateIndex())
     if not myState.isPacman and teammate_state.isPacman: reward += 0.05 
 
-    # 1. Goal Achievement Rewards (Positive)
+    # 1. Capture Reward
     for i in self.getOpponents(state):
         enemy = state.getAgentState(i)
         nextEnemy = nextState.getAgentState(i)
         if enemy.isPacman and not nextEnemy.isPacman: 
-            # CRITICAL FIX 3: Max positive sparse reward for capture
             reward += 1.0 
     
     myPos = state.getAgentState(self.index).getPosition()
     invaders = [state.getAgentPosition(i) for i in self.getOpponents(state) if state.getAgentState(i).isPacman and state.getAgentPosition(i) is not None]
     
-    if len(invaders) > 0:
+    # 2. Dense chase reward (CRITICAL: BOOSTED)
+    if len(invaders) > 0 and myPos:
         old_min_dist = min([self.getMazeDistance(myPos, p) for p in invaders])
         new_min_dist = min([self.getMazeDistance(successor.getAgentPosition(self.index), p) for p in invaders])
-        if new_min_dist < old_min_dist: reward += 0.4 # Dense chase reward
+        reward_boost = 0.8 if new_min_dist < old_min_dist else 0.0 
+        reward += reward_boost
 
-    # 2. Penalty Rewards (Negative)
+    # 3. Penalty Rewards (Food Loss: MAX PENALTY)
     food_defended_lost = len(self.getFoodYouAreDefending(state).asList()) - len(self.getFoodYouAreDefending(nextState).asList())
-    if food_defended_lost > 0: reward -= 1.0 # Max penalty for losing food
+    if food_defended_lost > 0: reward -= 1.0 
 
     return max(-1.0, min(1.0, reward))
