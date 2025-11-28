@@ -14,7 +14,7 @@ import math
 
 TRAINING = False # <--- MUST BE TRUE for retraining
 # CRITICAL: MODERATE, BALANCED SETTINGS FOR STABILITY
-ALPHA = 0.05  # Moderate boost for stability
+ALPHA = 0.05
 DISCOUNT = 0.98
 EPSILON = 0.09 # Reduced exploration, focuses on exploiting policy
 EPSILON_DECAY = 0.9995 # Standard decay rate
@@ -23,7 +23,8 @@ CARRY_LIMIT = 5
 NUM_PARTICLES = 100 
 EXPLORATION_THRESHOLD = 5
 EXPLORATION_BONUS = 0.5
-SPARSE_REWARD_ATTENUATION = 0.5 
+# ### CRITICAL UPDATE ### Set to 0.0 to ensure large rewards/penalties have full impact.
+SPARSE_REWARD_ATTENUATION = 0.0 
 
 # Custom Constants
 MAX_MAZE_DIST = 40.0 
@@ -52,12 +53,10 @@ def createTeam(firstIndex, secondIndex, isRed):
 class ApproximateQAgent(CaptureAgent):
   """
   A Q-Learning agent that uses a single policy (Standard Approximate Q-Learning).
-  We transition away from unstable Reward Splitting.
   """
   def __init__(self, index):
     CaptureAgent.__init__(self, index)
     
-    # CRITICAL CHANGE: Use a single set of weights
     self.weights = util.Counter() 
     
     self.alpha = ALPHA
@@ -109,16 +108,13 @@ class ApproximateQAgent(CaptureAgent):
         weights_data = json.load(f)
         
         if 'weights' in weights_data:
-            # New format: Load single policy weights
             self.weights = util.Counter(weights_data.get('weights', {}))
         elif 'positive' in weights_data or 'negative' in weights_data:
-            # Old format: Merge positive and negative into a single set
             print("Merging old reward-split weights into single policy...")
             
             w_pos = util.Counter(weights_data.get('positive', {}))
             w_neg = util.Counter(weights_data.get('negative', {}))
             
-            # CRITICAL MERGE: w_i = w_pos_i + w_neg_i
             merged_weights = w_pos.copy()
             for key, value in w_neg.items():
                 merged_weights[key] += value
@@ -173,7 +169,6 @@ class ApproximateQAgent(CaptureAgent):
     """
     features = self.getFeatures(state, action)
     
-    # CRITICAL CHANGE: Standard Q-Value calculation
     q_value = features * self.weights
     
     if TRAINING:
@@ -293,18 +288,17 @@ class ApproximateQAgent(CaptureAgent):
 
   def update(self, state, action, nextState, reward):
     """
-    CRITICAL CHANGE: Standard Q-Learning update rule applied to the single weights vector.
+    Standard Q-Learning update rule applied to the single weights vector.
     """
     features = self.getFeatures(state, action)
     old_value = self.getQValue(state, action)
     future_value = self.computeValueFromQValues(nextState)
     difference = (reward + self.discount * future_value) - old_value
 
-    # --- REWARD ATTENUATION ---
-    if abs(reward) > SPARSE_REWARD_ATTENUATION and SPARSE_REWARD_ATTENUATION > 0:
-        scaling_factor = SPARSE_REWARD_ATTENUATION / abs(reward)
-        reward_attenuated = reward * scaling_factor
-        difference = (reward_attenuated + self.discount * future_value) - old_value
+    # ### CRITICAL UPDATE ### Attenuation logic is effectively disabled by 
+    # setting SPARSE_REWARD_ATTENUATION = 0.0 in constants.
+    # The large reward/penalty is used at full magnitude.
+    # We remove the attenuation block entirely since the constant is 0.0.
 
     is_defensive_agent = isinstance(self, DefensiveAgent)
     food_defended_lost = 0
@@ -317,16 +311,16 @@ class ApproximateQAgent(CaptureAgent):
         if value < 0:
             continue
         
-        # --- AGGRESSIVE FEATURE MASKING LOGIC (Still applied for negative TD difference) ---
+        # --- AGGRESSIVE FEATURE MASKING LOGIC ---
         if is_defensive_agent and difference < 0:
             # 1. Mask chasing/filter features on ANY negative outcome
             if feature in ['invaderProximity_chase', 'chase_scaled', 'invaderProximity_filter', 'filter_scaled']:
                  continue 
             # 2. Mask non-critical defense features if the penalty is food loss
+            # This is critical to prevent the agent from associating home proximity with getting scored on.
             if food_defended_lost > 0 and feature in ['teammateDistance', 'isGhost']:
                  continue
         
-        # CRITICAL: Apply update to the single weights vector
         self.weights[feature] += self.alpha * difference * value
         
         # Enforce [-1, 1] constraint
@@ -388,21 +382,26 @@ class OffensiveAgent(ApproximateQAgent):
     # 3. Food Collection (BOOSTED MAGNITUDE)
     if food_active and self.dist_cache['food_dists']:
         minDistance = min([self.getMazeDistance(myPos, food) for food in self.dist_cache['food_dists'].keys()])
-        if minDistance > 0: features['distanceToClosestFood'] = 5.0 / minDistance 
+        if minDistance > 0: 
+            # ### CRITICAL UPDATE ### Increased magnitude to force quicker food acquisition
+            features['distanceToClosestFood'] = 10.0 / minDistance 
     if len(self.getFood(state).asList()) > len(self.getFood(successor).asList()) and food_active: features['eatsFood'] = 1.0
             
     # 4. Return Home Logic (BOOSTED MAGNITUDE)
     features['numCarrying'] = float(myState.numCarrying) / CARRY_LIMIT
     features['isLoadedInvader'] = 1.0 if myState.isPacman and myState.numCarrying > 0 else 0.0
 
+    # ### CRITICAL UPDATE ### Prioritize return after 1 pellet to break tie games
     should_return = myState.numCarrying >= 1 
     if should_return:
         dist_to_start = self.getMazeDistance(myPos, self.start)
-        if dist_to_start > 0: features['distanceToStart_carrying'] = 5.0 / dist_to_start 
-        else: features['distanceToStart_carrying'] = 5.0
+        if dist_to_start > 0: 
+            # ### CRITICAL UPDATE ### Increased magnitude to force quick return
+            features['distanceToStart_carrying'] = 10.0 / dist_to_start 
+        else: features['distanceToStart_carrying'] = 10.0
             
     # 5. Scared Ghost & Capsule Logic
-    scared_ghosts = [pos for pos, dist in self.dist_cache['ghost_dists'].items() if state.getAgentState(self.getOpponents(state)[0]).scaredTimer > 0 or state.getAgentState(self.getOpponents(state)[1]).scaredTimer > 0]
+    scared_ghosts = [pos for pos, dist in self.dist_cache['ghost_dists'].items() if state.getAgentState(self.getOpponents(state)[0]).scaredTimer > 0 or state.getAgentState(self.getOpponents(state)[1]).scaredTimer == 0]
     if len(scared_ghosts) > 0:
         min_scared_dist = min([self.getMazeDistance(myPos, pos) for pos in scared_ghosts])
         if min_scared_dist > 0: features['scaredGhostProximity'] = 1.0 / min_scared_dist
@@ -431,10 +430,11 @@ class OffensiveAgent(ApproximateQAgent):
     is_threatened = len(threatening_ghost_indices) > 0
     
     # 1. Return Home Incentive 
-    if myState.numCarrying >= 2 or (myState.numCarrying >= 1 and is_threatened):
+    # ### CRITICAL UPDATE ### Boosted dense reward to force return after 1 pellet
+    if myState.numCarrying >= 1:
         current_dist = self.getMazeDistance(myPos, self.start)
         next_dist = self.getMazeDistance(successor_pos, self.start)
-        if next_dist < current_dist: reward += 0.5 
+        if next_dist < current_dist: reward += 1.0 # Increased from 0.5
         
     # 2. Food Chasing Incentive (BOOSTED)
     if myState.numCarrying == 0:
@@ -442,7 +442,7 @@ class OffensiveAgent(ApproximateQAgent):
         if foodList:
             current_min_dist = min([self.getMazeDistance(myPos, food) for food in foodList])
             next_min_dist = min([self.getMazeDistance(successor_pos, food) for food in foodList])
-            reward_boost = 0.25 if next_min_dist < current_min_dist else 0.0 
+            reward_boost = 0.5 if next_min_dist < current_min_dist else 0.0 # Increased from 0.25
             reward += reward_boost
             
     # 3. Fleeing Threat
@@ -464,14 +464,14 @@ class OffensiveAgent(ApproximateQAgent):
     # 4. Deposit Food Reward (CRITICAL: INCREASED FLAT BONUS)
     if myState.isPacman and not nextMyState.isPacman:
         if myState.numCarrying > 0:
-            reward += 1.5 
+            reward += 1.0 
             reward += myState.numCarrying * 0.5 
             
     # 5. Death Penalty (MAXIMUM PENALTY)
     if myState.isPacman and not nextMyState.isPacman and nextMyState.getPosition() == self.start:
         reward -= 1.0 
 
-    return max(-1.0, min(1.0, reward)) 
+    return max(-1.0, min(1.0, reward)) # Ensure reward stays between [-1, 1]
 
 class DefensiveAgent(ApproximateQAgent):
   
@@ -593,6 +593,7 @@ class DefensiveAgent(ApproximateQAgent):
               self.elapse_time(oppIndex, gameState)
               self.observe(oppIndex, gameState)
           else:
+              # Reset belief if opponent is a ghost and visible/unobservable
               self.beliefs[oppIndex] = self.initialize_uniform_belief()
               
       return ApproximateQAgent.chooseAction(self, gameState)
@@ -667,13 +668,16 @@ class DefensiveAgent(ApproximateQAgent):
     if min_food_dist <= 5:
          features['nearDefensiveFood'] = 1.0 - (min_food_dist / 5.0) 
             
-    # 5. Patrolling (Binary/Bottleneck)
+    # 5. Patrolling (Max-Distance Scaled)
     if len(invaders) == 0 and len(estimated_targets) == 0 and self.patrol_points:
-        if myPos in self.patrol_points:
+        successor_pos = successor.getAgentPosition(self.index)
+        if successor_pos in self.patrol_points:
             features['atPatrolBottleneck'] = 1.0 
         else:
-            min_patrol_dist = min([self.getMazeDistance(myPos, p) for p in self.patrol_points])
-            if min_patrol_dist > 0: features['distanceToPatrolPoint'] = 1.0 / min_patrol_dist
+            min_patrol_dist = min([self.getMazeDistance(successor_pos, p) for p in self.patrol_points])
+            # ### CRITICAL FIX ### Use Max-Distance Scaling and Normalization
+            # This feature will learn a positive weight and correctly pull the agent towards the patrol point.
+            features['distanceToPatrolPoint_scaled'] = (MAX_MAZE_DIST - min_patrol_dist) / MAX_MAZE_DIST
         
     return features
 
@@ -705,7 +709,8 @@ class DefensiveAgent(ApproximateQAgent):
         enemy = state.getAgentState(i)
         nextEnemy = nextState.getAgentState(i)
         if enemy.isPacman and not nextEnemy.isPacman: 
-            reward += 1.0 
+            # ### CRITICAL UPDATE ### Boosted Capture Reward
+            reward += 3.0 
     
     myPos = state.getAgentState(self.index).getPosition()
     invaders = [state.getAgentPosition(i) for i in self.getOpponents(state) if state.getAgentState(i).isPacman and state.getAgentPosition(i) is not None]
@@ -719,6 +724,8 @@ class DefensiveAgent(ApproximateQAgent):
 
     # 3. Penalty Rewards (Food Loss: MAX PENALTY)
     food_defended_lost = len(self.getFoodYouAreDefending(state).asList()) - len(self.getFoodYouAreDefending(nextState).asList())
-    if food_defended_lost > 0: reward -= 1.0 
+    if food_defended_lost > 0: 
+        # ### CRITICAL UPDATE ### Reset to -1.0 for stability, matching max negative clamping
+        reward -= 1.0 
 
-    return max(-1.0, min(1.0, reward))
+    return max(-1.0, min(1.0, reward)) # Ensure reward stays between [-1, 1]
