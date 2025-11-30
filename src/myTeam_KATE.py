@@ -30,7 +30,7 @@ SPARSE_REWARD_ATTENUATION = 0.0
 
 # Custom Constants
 MAX_MAZE_DIST = 40.0 
-# *** FIX 1: ROLE-SPECIFIC WEIGHT PATHS ***
+# --- FIX 1: ROLE-SPECIFIC WEIGHT PATHS ---
 WEIGHT_PATH_OFFENSE = 'weights_KATE_Offense.json' 
 WEIGHT_PATH_DEFENSE = 'weights_KATE_Defense.json' 
 
@@ -91,7 +91,7 @@ class ApproximateQAgent(CaptureAgent):
     self.isRed = None 
     self.dist_cache = {} 
     
-    # *** FIX 1: Define specific path based on agent type ***
+    # FIX 1: Define specific path based on agent type
     if isinstance(self, OffensiveAgent):
         self.weight_path = WEIGHT_PATH_OFFENSE
     else:
@@ -273,35 +273,10 @@ class ApproximateQAgent(CaptureAgent):
     return gameState.generateSuccessor(self.index, action)
 
   def getReward(self, state, action, nextState):
-      reward = 0.0
-      
-      is_defensive_agent = isinstance(self, DefensiveAgent)
-
-      # --- Penalty for poor movement fluency (Only for Defensive Agent) ---
-      if is_defensive_agent:
-          if action == game.Directions.STOP:
-              reward += REWARD_MOVE_PENALTY 
-          
-          if self.lastChosenAction is not None and action == game.Directions.REVERSE[self.lastChosenAction]:
-              reward += REWARD_MOVE_PENALTY
-
-      if TRAINING and self.episodesSoFar < START_PUSH_EPISODES:
-          myState = state.getAgentState(self.index)
-          nextMyState = nextState.getAgentState(self.index)
-          
-          myPos = myState.getPosition()
-          nextMyPos = nextMyState.getPosition()
-
-          if myPos and nextMyPos:
-              current_dist_to_start = self.getMazeDistance(myPos, self.start)
-              next_dist_to_start = self.getMazeDistance(nextMyPos, self.start)
-
-              if next_dist_to_start > current_dist_to_start:
-                  reward += 0.02 
-              elif next_dist_to_start < current_dist_to_start and current_dist_to_start < 5:
-                  reward -= 0.02 
-      
-      return reward
+      """
+      Base reward function. Subclasses should override this with their own specific reward logic.
+      """
+      return 0.0
 
   def update(self, state, action, nextState, reward):
     """
@@ -329,7 +304,8 @@ class ApproximateQAgent(CaptureAgent):
         
         # 1. Defensive Agent Masking (Masks all features used for defense)
         if is_defensive_agent and difference < 0:
-             if feature in ['isGhost', 'distanceToDefensiveFood_norm', 'distanceToPatrolPoint_scaled', 'atPatrolBottleneck', 'bias_defense', 'chase_scaled', 'invaderProximity_chase', 'teammateDistance_norm']:
+             # Mask core identity, patrol, and chase features from negative updates (Final Fix)
+             if feature in ['isGhost', 'distanceToDefensiveFood_norm', 'distanceToPatrolPoint_scaled', 'atPatrolBottleneck', 'bias_defense', 'chase_scaled', 'invaderProximity_chase', 'teammateDistance_norm', 'filter_scaled', 'invaderProximity_filter']:
                  continue
         
         # 2. Offensive Agent Masking (Targeted Fix for Death Penalty)
@@ -436,81 +412,72 @@ class OffensiveAgent(ApproximateQAgent):
     return features
 
   def getReward(self, state, action, nextState):
-    reward = ApproximateQAgent.getReward(self, state, action, nextState)
-
+    reward = 0.0
     myState = state.getAgentState(self.index)
     nextMyState = nextState.getAgentState(self.index)
-    successor = self.getSuccessor(state, action)
     myPos = state.getAgentPosition(self.index)
-    successor_pos = successor.getAgentPosition(self.index)
-    
-    max_reward_cap = REWARD_CAPTURE_OPPONENT 
+    successor_pos = nextState.getAgentPosition(self.index)
 
-    if myPos is None or successor_pos is None: 
-        return max(REWARD_DEATH_PENALTY, min(max_reward_cap, reward))
+    # --- Early-game "Start Push" logic to encourage exploration ---
+    if TRAINING and self.episodesSoFar < START_PUSH_EPISODES and myPos and successor_pos:
+        current_dist_to_start = self.getMazeDistance(myPos, self.start)
+        next_dist_to_start = self.getMazeDistance(successor_pos, self.start)
+        if next_dist_to_start > current_dist_to_start:
+            reward += 0.02
+        elif next_dist_to_start < current_dist_to_start and current_dist_to_start < 5:
+            reward -= 0.02
 
-    threatening_ghost_indices = [g for g in self.getOpponents(state) 
-        if not state.getAgentState(g).isPacman and 
-           state.getAgentPosition(g) is not None and 
+    if myPos is None or successor_pos is None:
+        return max(REWARD_DEATH_PENALTY, min(REWARD_CAPTURE_OPPONENT, reward))
+
+    threatening_ghost_indices = [g for g in self.getOpponents(state)
+        if not state.getAgentState(g).isPacman and
+           state.getAgentPosition(g) is not None and
            self.getMazeDistance(myPos, state.getAgentPosition(g)) <= 5]
     is_threatened = len(threatening_ghost_indices) > 0
-    
-    # 1. Return Home Incentive (Normalized Dense Reward)
+
+    # 1. Return Home Incentive
     if myState.numCarrying >= 1:
         current_dist = self.getMazeDistance(myPos, self.start)
         next_dist = self.getMazeDistance(successor_pos, self.start)
-        if next_dist < current_dist: reward += REWARD_MOVEMENT_BOOST 
-        
-    # 2. Food Chasing Incentive (Normalized Dense Reward)
+        if next_dist < current_dist:
+            reward += REWARD_MOVEMENT_BOOST
+
+    # 2. Food Chasing Incentive
     if myState.numCarrying == 0:
         foodList = self.getFood(state).asList()
         if foodList:
             current_min_dist = min([self.getMazeDistance(myPos, food) for food in foodList])
             next_min_dist = min([self.getMazeDistance(successor_pos, food) for food in foodList])
-            reward_boost = REWARD_MOVEMENT_BOOST if next_min_dist < current_min_dist else 0.0 
-            reward += reward_boost
-            
-        # Encourage moving away from the starting base when empty-handed
-        current_dist_from_start = self.getMazeDistance(myPos, self.start)
-        next_dist_from_start = self.getMazeDistance(successor_pos, self.start)
-        if next_dist_from_start > current_dist_from_start:
-            reward += 0.01 
+            if next_min_dist < current_min_dist:
+                reward += REWARD_MOVEMENT_BOOST
 
-            
     # 3. Fleeing Threat
     if is_threatened and myState.isPacman:
-        closest_ghost_idx = min(threatening_ghost_indices, key=lambda g: self.getMazeDistance(myPos, state.getAgentPosition(g)))
-        closest_ghost_pos = state.getAgentPosition(closest_ghost_idx)
+        closest_ghost_pos = min([state.getAgentPosition(g) for g in threatening_ghost_indices], key=lambda pos: self.getMazeDistance(myPos, pos))
         if closest_ghost_pos:
             current_ghost_dist = self.getMazeDistance(myPos, closest_ghost_pos)
             next_ghost_dist = self.getMazeDistance(successor_pos, closest_ghost_pos)
-            
-            flee_reward = 0.0
-            if next_ghost_dist > current_ghost_dist: 
-                if current_ghost_dist < 3:
-                    flee_reward = REWARD_MOVEMENT_BOOST * 2.0
-                else:
-                    flee_reward = REWARD_MOVEMENT_BOOST * 0.5
-            reward += flee_reward
+            if next_ghost_dist > current_ghost_dist:
+                flee_multiplier = 2.0 if current_ghost_dist < 3 else 0.5
+                reward += REWARD_MOVEMENT_BOOST * flee_multiplier
 
-    # --- Sparse Achievement Rewards (Normalized) ---
+    # --- Sparse Rewards ---
     if len(self.getFood(nextState).asList()) < len(self.getFood(state).asList()):
-        reward += REWARD_EAT_FOOD 
-        
+        reward += REWARD_EAT_FOOD
     if len(self.getCapsules(nextState)) < len(self.getCapsules(state)):
-        reward += REWARD_EAT_CAPSULE 
+        reward += REWARD_EAT_CAPSULE
 
-    # 4. Deposit Food Reward (CRITICAL: Normalized Flat Bonus)
-    if myState.isPacman and not nextMyState.isPacman:
-        if myState.numCarrying > 0:
-            reward += REWARD_DEPOSIT_FOOD 
-            reward += myState.numCarrying * 0.1 
-            
-    # 5. Death Penalty (MAXIMUM PENALTY)
+    # 4. Deposit Food Reward
+    if myState.isPacman and not nextMyState.isPacman and myState.numCarrying > 0:
+        reward += REWARD_DEPOSIT_FOOD
+        reward += myState.numCarrying * 0.1
+
+    # 5. Death Penalty
     if myState.isPacman and not nextMyState.isPacman and nextMyState.getPosition() == self.start:
-        reward += REWARD_DEATH_PENALTY 
+        reward += REWARD_DEATH_PENALTY
 
-    return max(REWARD_DEATH_PENALTY, min(max_reward_cap, reward)) 
+    return max(REWARD_DEATH_PENALTY, min(REWARD_CAPTURE_OPPONENT, reward))
 
 class DefensiveAgent(ApproximateQAgent):
   
@@ -677,7 +644,7 @@ class DefensiveAgent(ApproximateQAgent):
     
     if myPos is None: return features 
 
-    # --- STRUCTURAL FIX: DUAL BIAS FEATURE SPLIT ---
+    # --- FIX: DUAL BIAS FEATURE SPLIT ---
     features['bias_defense'] = 1.0 
     
     if action == game.Directions.STOP: features['isGoingToStop'] = 1.0
@@ -733,50 +700,50 @@ class DefensiveAgent(ApproximateQAgent):
     return features
 
   def getReward(self, state, action, nextState):
-    reward = ApproximateQAgent.getReward(self, state, action, nextState)
-
+    reward = 0.0
     myState = state.getAgentState(self.index)
     successor = self.getSuccessor(state, action)
-    
-    # --- Patrol Dense Reward (Low priority) ---
-    if (self.patrol_points and len([a for a in self.getOpponents(state) if state.getAgentState(a).isPacman]) == 0):
-        
-        myPos = myState.getPosition()
-        successor_pos = successor.getAgentPosition(self.index)
-        
-        if myPos and successor_pos:
-            current_min_dist = min([self.getMazeDistance(myPos, p) for p in self.patrol_points])
-            next_min_dist = min([self.getMazeDistance(successor_pos, p) for p in self.patrol_points])
-            
-            if next_min_dist < current_min_dist: reward += 0.05 
-            elif successor_pos in self.patrol_points and successor_pos != myPos: reward += 0.1 
-            
-    # === Coordination/Chasing Rewards ===
-    teammate_state = state.getAgentState(self.getTeammateIndex())
-    if not myState.isPacman and teammate_state.isPacman: reward += 0.05 
+    myPos = myState.getPosition()
+    successor_pos = successor.getAgentPosition(self.index)
 
-    # 1. Capture Reward (CRITICAL: MAX REWARD)
+    # Penalty for stopping or reversing
+    if action == game.Directions.STOP:
+        reward += REWARD_MOVE_PENALTY
+    if self.lastChosenAction is not None and action == game.Directions.REVERSE[self.lastChosenAction]:
+        reward += REWARD_MOVE_PENALTY
+
+    # --- Sparse Rewards ---
+    # 1. Capture Reward (Highest Priority)
     for i in self.getOpponents(state):
         enemy = state.getAgentState(i)
         nextEnemy = nextState.getAgentState(i)
-        if enemy.isPacman and not nextEnemy.isPacman: 
-            reward += REWARD_CAPTURE_OPPONENT 
-    
-    myPos = state.getAgentState(self.index).getPosition()
-    invaders = [state.getAgentPosition(i) for i in self.getOpponents(state) if state.getAgentState(i).isPacman and state.getAgentPosition(i) is not None]
-    
-    # 2. Dense chase reward (CRITICAL: Normalized)
-    if len(invaders) > 0 and myPos:
-        old_min_dist = min([self.getMazeDistance(myPos, p) for p in invaders])
-        new_min_dist = min([self.getMazeDistance(successor.getAgentPosition(self.index), p) for p in invaders])
-        reward_boost = REWARD_MOVEMENT_BOOST if new_min_dist < old_min_dist else 0.0 
-        reward += reward_boost
+        if enemy.isPacman and not nextEnemy.isPacman:
+            reward += REWARD_CAPTURE_OPPONENT
 
-    # 3. Penalty Rewards (Food Loss: MAX PENALTY)
+    # 2. Penalty for losing food
     food_defended_lost = len(self.getFoodYouAreDefending(state).asList()) - len(self.getFoodYouAreDefending(nextState).asList())
-    # *** FIX 2: Only defensive agent gets penalized by this. Offensive Agent reward is handled in its override. ***
-    if food_defended_lost > 0 and isinstance(self, DefensiveAgent): 
-        reward += REWARD_FOOD_LOSS_PENALTY 
+    if food_defended_lost > 0:
+        reward += REWARD_FOOD_LOSS_PENALTY
 
-    max_reward_cap = REWARD_CAPTURE_OPPONENT 
-    return max(REWARD_FOOD_LOSS_PENALTY, min(max_reward_cap, reward))
+    # --- Dense Rewards ---
+    if myPos and successor_pos:
+        invaders = [state.getAgentPosition(i) for i in self.getOpponents(state) if state.getAgentState(i).isPacman and state.getAgentPosition(i) is not None]
+        
+        # 3. Dense chase reward for closing distance to visible invaders
+        if len(invaders) > 0:
+            old_min_dist = min([self.getMazeDistance(myPos, p) for p in invaders])
+            new_min_dist = min([self.getMazeDistance(successor_pos, p) for p in invaders])
+            if new_min_dist < old_min_dist:
+                reward += REWARD_MOVEMENT_BOOST
+        
+        # 4. Dense patrol reward when no invaders are visible
+        elif self.patrol_points:
+            current_min_dist = min([self.getMazeDistance(myPos, p) for p in self.patrol_points])
+            next_min_dist = min([self.getMazeDistance(successor_pos, p) for p in self.patrol_points])
+            if next_min_dist < current_min_dist:
+                reward += 0.05  # Smaller reward for patrolling
+            if successor_pos in self.patrol_points and successor_pos != myPos:
+                reward += 0.1
+
+    # Clamp the reward to the specified bounds
+    return max(REWARD_FOOD_LOSS_PENALTY, min(REWARD_CAPTURE_OPPONENT, reward))
