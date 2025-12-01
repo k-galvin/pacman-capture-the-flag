@@ -34,8 +34,9 @@ MAX_MAZE_DIST = 40.0
 WEIGHT_PATH_OFFENSE = 'weights_KATE_Offense.json' 
 WEIGHT_PATH_DEFENSE = 'weights_KATE_Defense.json' 
 
-# --- FEATURE AND REWARD CONSTANTS (Retained Aggressive Tuning) ---
-VISIBLE_CHASE_FACTOR = 1.5 
+# --- FEATURE AND REWARD CONSTANTS (Retuned for Aggression) ---
+VISIBLE_CHASE_FACTOR = 2.5
+INFERRED_CHASE_FACTOR = 1.5
 SHOULD_RETURN_FACTOR = 3.0 
 OFFENSE_FEATURE_BOOST = 2.5 
 
@@ -485,16 +486,18 @@ class DefensiveAgent(ApproximateQAgent):
       ApproximateQAgent.registerInitialState(self, gameState)
       walls = gameState.getWalls()
       
-      if self.isRed: 
-          opponent_start_x = self.center_x + 1
-          opponent_end_x = self.width 
+      if self.isRed:
+          # Correctly define legal positions for the particle filter on our (Red) side
+          start_x = 0
+          end_x = self.center_x
       else:
-          opponent_start_x = 0
-          opponent_end_x = self.center_x 
+          # Correctly define legal positions for the particle filter on our (Blue) side
+          start_x = self.center_x
+          end_x = self.width
 
       self.legalPositions = []
-      for x in range(opponent_start_x, opponent_end_x):
-          for y in range(1, self.height - 1):
+      for x in range(start_x, end_x):
+          for y in range(self.height):
               if not walls[x][y]:
                   self.legalPositions.append((x, y))
               
@@ -505,11 +508,31 @@ class DefensiveAgent(ApproximateQAgent):
 
       self.defensive_food_pos = self.getFoodYouAreDefending(gameState).asList()
       
-      # Patrol points near the center line
+      # Define strategic patrol zones: top, middle, and bottom
       self.patrol_points = []
       patrol_x = self.center_x - 1 if self.isRed else self.center_x + 1
-      for y in [6, 7, 8, 9]:
-          if not gameState.hasWall(patrol_x, y): self.patrol_points.append((patrol_x, y))
+      
+      # Define zones by y-coordinates, adjusted for the specific map layout
+      top_zone = [1, 2, 3]
+      mid_zone = [6, 7, 8, 9]
+      bot_zone = [12, 13, 14]
+      
+      # Add valid patrol points from each zone
+      for y in top_zone:
+          if not gameState.hasWall(patrol_x, y):
+              self.patrol_points.append((patrol_x, y))
+      for y in mid_zone:
+          if not gameState.hasWall(patrol_x, y):
+              self.patrol_points.append((patrol_x, y))
+      for y in bot_zone:
+          if not gameState.hasWall(patrol_x, y):
+              self.patrol_points.append((patrol_x, y))
+
+      # If for some reason no points were added (e.g., a different map), fall back to the full line
+      if not self.patrol_points:
+          for y in range(self.height):
+              if not gameState.hasWall(patrol_x, y):
+                  self.patrol_points.append((patrol_x, y))
 
 
   def initialize_uniform_belief(self):
@@ -533,16 +556,8 @@ class DefensiveAgent(ApproximateQAgent):
                   next_x, next_y = int(pos[0] + dx), int(pos[1] + dy)
                   nextPos = (next_x, next_y)
                   
-                  is_crossing_back_red = self.isRed and next_x <= self.center_x - 1
-                  is_crossing_back_blue = not self.isRed and next_x >= self.center_x
-                  
-                  if is_crossing_back_red or is_crossing_back_blue:
-                      continue
-                      
-                  if nextPos == pos and not walls[pos[0]][pos[1]]:
-                      possible_successors.append(nextPos)
-                  elif nextPos != pos and nextPos in self.legalPositions:
-                      possible_successors.append(nextPos)
+                  if not walls[next_x][next_y]:
+                    possible_successors.append(nextPos)
               
               unique_successors = list(set(possible_successors))
               if not unique_successors: unique_successors = [pos] 
@@ -658,25 +673,37 @@ class DefensiveAgent(ApproximateQAgent):
     features['teammateIsPacman'] = 1.0 if teammate_state.isPacman else 0.0
 
     # 1. Opponent/Invader Features
-    invaders = self.dist_cache['invader_dists']
-    features['numInvaders'] = float(len(invaders)) 
+    # *** FIX: Added 'capturesInvader' feature to break deadlocks ***
+    current_invaders = [a for a in self.getOpponents(state) if state.getAgentState(a).isPacman and state.getAgentState(a).getPosition() is not None]
+    successor_invaders = [a for a in self.getOpponents(successor) if successor.getAgentState(a).isPacman and successor.getAgentState(a).getPosition() is not None]
+
+    if len(current_invaders) > len(successor_invaders):
+        features['capturesInvader'] = 1.0
+
+    features['numInvaders'] = float(len(successor_invaders))
     
-    if len(invaders) > 0:
-      min_dist = min([self.getMazeDistance(myPos, pos) for pos in invaders.keys()])
-      if min_dist > 0: 
-          # Applied visible chase boost
-          features['chase_scaled'] = ((MAX_MAZE_DIST - min_dist) / MAX_MAZE_DIST) * VISIBLE_CHASE_FACTOR
-          features['invaderProximity_chase'] = (1.0 - (min_dist / MAX_MAZE_DIST)) * VISIBLE_CHASE_FACTOR
+    visible_invader_dists = self.dist_cache['invader_dists']
+    if len(visible_invader_dists) > 0:
+        closest_invader_pos = min(visible_invader_dists, key=visible_invader_dists.get)
+        maze_dist = visible_invader_dists[closest_invader_pos]
+        
+        if maze_dist > 0:
+            # Feature based on the true path distance
+            features['chase_maze_dist'] = ((MAX_MAZE_DIST - maze_dist) / MAX_MAZE_DIST) * VISIBLE_CHASE_FACTOR
+            
+            # Feature based on the raw manhattan distance to give a sense of "map control"
+            manhattan_dist = util.manhattanDistance(myPos, closest_invader_pos)
+            features['chase_manhattan_dist'] = ((MAX_MAZE_DIST - manhattan_dist) / MAX_MAZE_DIST)
     
-    # 2. Inferred Target Features (FIX 3: Uses filtered position when no invaders are visible)
+    # 2. Inferred Target Features (Uses filtered position when no invaders are visible)
     estimated_targets = self.dist_cache['filter_dists']
-    if len(invaders) == 0 and len(estimated_targets) > 0:
+    if len(visible_invader_dists) == 0 and len(estimated_targets) > 0:
         min_est_dist = min([self.getMazeDistance(myPos, pos) for pos in estimated_targets.keys()])
         
         if min_est_dist > 0: 
-            # These features drive the agent toward the estimated invader position
-            features['filter_scaled'] = (MAX_MAZE_DIST - min_est_dist) / MAX_MAZE_DIST
-            features['invaderProximity_filter'] = 1.0 - (min_est_dist / MAX_MAZE_DIST)
+            # These features drive the agent toward the estimated invader position, boosted by the new factor
+            features['filter_scaled'] = ((MAX_MAZE_DIST - min_est_dist) / MAX_MAZE_DIST) * INFERRED_CHASE_FACTOR
+            features['invaderProximity_filter'] = (1.0 - (min_est_dist / MAX_MAZE_DIST)) * INFERRED_CHASE_FACTOR
             
     # 3. Status Features
     features['isGhost'] = 1.0 if not myState.isPacman else 0.0 
@@ -689,7 +716,7 @@ class DefensiveAgent(ApproximateQAgent):
         features['distanceToDefensiveFood_norm'] = (MAX_MAZE_DIST - dist_to_food) / MAX_MAZE_DIST 
         
     # 5. Patrolling (Max-Distance Scaled)
-    if len(invaders) == 0 and len(estimated_targets) == 0 and self.patrol_points:
+    if len(visible_invader_dists) == 0 and len(estimated_targets) == 0 and self.patrol_points:
         successor_pos = successor.getAgentPosition(self.index)
         if successor_pos in self.patrol_points:
             features['atPatrolBottleneck'] = 1.0 
@@ -729,21 +756,18 @@ class DefensiveAgent(ApproximateQAgent):
     if myPos and successor_pos:
         invaders = [state.getAgentPosition(i) for i in self.getOpponents(state) if state.getAgentState(i).isPacman and state.getAgentPosition(i) is not None]
         
-        # 3. Dense chase reward for closing distance to visible invaders
+        # 3. Shaped chase reward for closing distance to visible invaders
         if len(invaders) > 0:
             old_min_dist = min([self.getMazeDistance(myPos, p) for p in invaders])
             new_min_dist = min([self.getMazeDistance(successor_pos, p) for p in invaders])
             if new_min_dist < old_min_dist:
-                reward += REWARD_MOVEMENT_BOOST
+                reward += REWARD_MOVEMENT_BOOST  # Base reward for getting closer
+                
+                # Bonus rewards for getting into the "kill zone"
+                if new_min_dist < 3:
+                    reward += 0.3
+                if new_min_dist < 2:
+                    reward += 0.4
         
-        # 4. Dense patrol reward when no invaders are visible
-        elif self.patrol_points:
-            current_min_dist = min([self.getMazeDistance(myPos, p) for p in self.patrol_points])
-            next_min_dist = min([self.getMazeDistance(successor_pos, p) for p in self.patrol_points])
-            if next_min_dist < current_min_dist:
-                reward += 0.05  # Smaller reward for patrolling
-            if successor_pos in self.patrol_points and successor_pos != myPos:
-                reward += 0.1
-
     # Clamp the reward to the specified bounds
     return max(REWARD_FOOD_LOSS_PENALTY, min(REWARD_CAPTURE_OPPONENT, reward))
