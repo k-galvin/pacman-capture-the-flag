@@ -689,11 +689,17 @@ class DefensiveAgent(ApproximateQAgent):
         
         if maze_dist > 0:
             # Feature based on the true path distance
-            features['chase_maze_dist'] = ((MAX_MAZE_DIST - maze_dist) / MAX_MAZE_DIST) * VISIBLE_CHASE_FACTOR
+            features['chaseMazeDist'] = ((MAX_MAZE_DIST - maze_dist) / MAX_MAZE_DIST) * VISIBLE_CHASE_FACTOR
             
             # Feature based on the raw manhattan distance to give a sense of "map control"
             manhattan_dist = util.manhattanDistance(myPos, closest_invader_pos)
-            features['chase_manhattan_dist'] = ((MAX_MAZE_DIST - manhattan_dist) / MAX_MAZE_DIST)
+            features['chaseManhattanDist'] = ((MAX_MAZE_DIST - manhattan_dist) / MAX_MAZE_DIST)
+            
+    # *** NEW: Post-Capture Reset Feature ***
+    # If a capture just occurred, strongly incentivize returning to the patrol line
+    elif len(current_invaders) > 0 and len(successor_invaders) == 0 and self.patrol_points:
+        min_patrol_dist = min([self.getMazeDistance(myPos, p) for p in self.patrol_points])
+        features['postCaptureReset'] = (MAX_MAZE_DIST - min_patrol_dist) / MAX_MAZE_DIST
     
     # 2. Inferred Target Features (Uses filtered position when no invaders are visible)
     estimated_targets = self.dist_cache['filter_dists']
@@ -709,20 +715,23 @@ class DefensiveAgent(ApproximateQAgent):
     features['isGhost'] = 1.0 if not myState.isPacman else 0.0 
     features['isScared'] = 1.0 if myState.scaredTimer > 0 else 0.0 
     
-    # 4. Defensive Food Proximity (Normalized, 0-1 range)
-    if self.defensive_food_pos:
-        min_food_dist = min(self.defensive_food_pos, key=lambda p: self.getMazeDistance(myPos, p))
-        dist_to_food = self.getMazeDistance(myPos, min_food_dist)
-        features['distanceToDefensiveFood_norm'] = (MAX_MAZE_DIST - dist_to_food) / MAX_MAZE_DIST 
-        
-    # 5. Patrolling (Max-Distance Scaled)
-    if len(visible_invader_dists) == 0 and len(estimated_targets) == 0 and self.patrol_points:
-        successor_pos = successor.getAgentPosition(self.index)
-        if successor_pos in self.patrol_points:
-            features['atPatrolBottleneck'] = 1.0 
-        else:
-            min_patrol_dist = min([self.getMazeDistance(successor_pos, p) for p in self.patrol_points])
-            features['distanceToPatrolPoint_scaled'] = (MAX_MAZE_DIST - min_patrol_dist) / MAX_MAZE_DIST
+    # --- IDLE BEHAVIOR FEATURES ---
+    # These features are only active when no threat is detected.
+    if len(visible_invader_dists) == 0 and len(estimated_targets) == 0:
+        # 4. Defensive Food Proximity (Normalized, 0-1 range)
+        if self.defensive_food_pos:
+            min_food_dist = min(self.defensive_food_pos, key=lambda p: self.getMazeDistance(myPos, p))
+            dist_to_food = self.getMazeDistance(myPos, min_food_dist)
+            features['distanceToDefensiveFood_norm'] = (MAX_MAZE_DIST - dist_to_food) / MAX_MAZE_DIST 
+            
+        # 5. Patrolling (Max-Distance Scaled)
+        if self.patrol_points:
+            successor_pos = successor.getAgentPosition(self.index)
+            if successor_pos in self.patrol_points:
+                features['atPatrolBottleneck'] = 1.0 
+            else:
+                min_patrol_dist = min([self.getMazeDistance(successor_pos, p) for p in self.patrol_points])
+                features['distanceToPatrolPoint_scaled'] = (MAX_MAZE_DIST - min_patrol_dist) / MAX_MAZE_DIST
         
     return features
 
