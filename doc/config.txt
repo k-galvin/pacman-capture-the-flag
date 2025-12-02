@@ -1,0 +1,3 @@
+To run training, navigate to the src directory, ensure the TRAINING constant in myTeam_KATE is set to True and there are no exisiting weights files, then run the following command:
+
+python capture.py -r myTeam_KATE -b myTeam_KATE -n 1100 -q
