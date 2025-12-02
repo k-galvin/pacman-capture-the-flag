@@ -1,0 +1,36 @@
+{
+    "offense_weights": {
+        "bias_offense": 0.965604965801572,
+        "teammateCarryingFood": 0.0,
+        "teammateOnDefense": 0.965604965801572,
+        "distanceToClosestFood_norm": 0.928642792712686,
+        "numCarrying": 1.0,
+        "isLoadedInvader": 1.0,
+        "distanceToCapsule_norm": 0.9735108281974413,
+        "isGoingToStop": -0.0636433516101681,
+        "reverseAction": -0.0636433516101681,
+        "ghostProximity_threat": 0.0050201778524240764,
+        "eatsFood": -0.022962796435888028,
+        "distanceToStart_carrying_norm": 0.9839226990455835,
+        "scaredGhostProximity_norm": 0.9970764846870035
+    },
+    "defense_weights": {
+        "bias_defense": 1.0,
+        "teammateDistance_norm": 1.0,
+        "teammateIsPacman": 0.3154062051188766,
+        "numInvaders": 0.9852831783978935,
+        "isGhost": 1.0,
+        "isScared": -0.6509023177205936,
+        "distanceToDefensiveFood_norm": 1.0,
+        "distanceToPatrolPoint_scaled": 1.0,
+        "isGoingToStop": -0.4590828218197234,
+        "reverseAction": -0.4590828218197234,
+        "filter_scaled": 1.0,
+        "invaderProximity_filter": 1.0,
+        "chaseMazeDist": 0.9641080926232263,
+        "chaseManhattanDist": 0.984791013717571,
+        "atPatrolBottleneck": 1.0,
+        "capturesInvader": 1.0,
+        "postCaptureReset": 1.0
+    }
+}
