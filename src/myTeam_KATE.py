@@ -2,9 +2,7 @@ from captureAgents import CaptureAgent
 import random, time, util
 import game
 import json
-from collections import defaultdict
 import os 
-import math
 
 ##################
 # Game Constants #
