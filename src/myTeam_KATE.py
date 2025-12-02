@@ -16,7 +16,6 @@ TRAINING = False
 
 # Name of weights / any agent parameters that should persist between
 # games. Should be loaded at the start of any game, training or otherwise
-# --- FIX: Single combined weight file for both agents ---
 WEIGHT_PATH = 'weights_KATE.json' 
 
 # Hyperparameter Values
@@ -100,7 +99,6 @@ class ApproximateQAgent(CaptureAgent):
     self.dist_cache = {} 
     self.weight_path = WEIGHT_PATH
     
-    # --- FIX 1: Define unique role key for single file persistence ---
     # This key is used to store this agent's weights within the single JSON file.
     if isinstance(self, OffensiveAgent):
         self.role_key = "offense_weights"
@@ -350,7 +348,7 @@ class ApproximateQAgent(CaptureAgent):
     for feature, value in features.items():
         # Attribution and Masking Logic
         
-        # 1. Defensive Agent Masking (Masks all features used for defense)
+        # Defensive Agent Masking (Masks all features used for defense)
         if is_defensive_agent and difference < 0:
              # ATTRIBUTION FIX: If the agent experienced a negative outcome,
              # don't blame the features that encourage core defensive behavior (like patrolling or chasing).
