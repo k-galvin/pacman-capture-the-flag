@@ -12,35 +12,34 @@ import os
 # [!] Submit your final team with this set to False!
 TRAINING = False
 
-
 # Hyperparameter Values
-ALPHA = 0.05 
+ALPHA = 0.05
 DISCOUNT = 0.98
-EPSILON_START = 0.7 
+EPSILON_START = 0.7
 EPSILON_END = 0.01
-EPSILON_DECAY = 0.994 
+EPSILON_DECAY = 0.994
 
 # Feature and Reward Constants
 START_PUSH_EPISODES = 20
 CARRY_LIMIT = 5
-NUM_PARTICLES = 100 
+NUM_PARTICLES = 100
 EXPLORATION_THRESHOLD = 5
-EXPLORATION_BONUS = 0.005 
-SPARSE_REWARD_ATTENUATION = 0.0 
-MAX_MAZE_DIST = 40.0 
+EXPLORATION_BONUS = 0.005
+SPARSE_REWARD_ATTENUATION = 0.0
+MAX_MAZE_DIST = 40.0
 
 VISIBLE_CHASE_FACTOR = 2.5
 INFERRED_CHASE_FACTOR = 1.5
-SHOULD_RETURN_FACTOR = 3.0 
-OFFENSE_FEATURE_BOOST = 2.5 
+SHOULD_RETURN_FACTOR = 3.0
+OFFENSE_FEATURE_BOOST = 2.5
 REWARD_DEPOSIT_FOOD = 1.0
 REWARD_DEATH_PENALTY = -1.0
-REWARD_CAPTURE_OPPONENT = 3.0 
+REWARD_CAPTURE_OPPONENT = 3.0
 REWARD_FOOD_LOSS_PENALTY = -1.0
-REWARD_EAT_FOOD = 0.2 
+REWARD_EAT_FOOD = 0.2
 REWARD_EAT_CAPSULE = 0.2
-REWARD_MOVEMENT_BOOST = 0.25 
-REWARD_MOVE_PENALTY = -0.4 
+REWARD_MOVEMENT_BOOST = 0.25
+REWARD_MOVE_PENALTY = -0.4
 
 #################
 # Team creation #
@@ -324,7 +323,7 @@ class ApproximateQAgent(CaptureAgent):
              # ATTRIBUTION FIX: If the agent experienced a negative outcome,
              # don't blame the features that encourage core defensive behavior (like patrolling or chasing).
              # This prevents the agent from learning to be passive.
-             if feature in ['is_ghost', 'distance_to_defensive_food_norm', 'distance_to_patrol_point_scaled', 'at_patrol_bottleneck', 'bias_defense', 'chase_scaled', 'invader_proximity_chase', 'teammate_distance_norm', 'filter_scaled', 'invader_proximity_filter']:
+             if feature in ['is_ghost', 'distance_to_defensive_food_norm', 'distance_to_patrol_point_scaled', 'at_patrol_bottleneck', 'bias_defense', 'chase_maze_dist', 'teammate_distance_norm', 'filter_scaled', 'invader_proximity_filter']:
                  continue
         
         # 2. Offensive Agent Masking (Targeted Fix for Death Penalty)
