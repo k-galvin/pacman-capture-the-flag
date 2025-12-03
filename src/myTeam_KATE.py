@@ -97,7 +97,6 @@ class ApproximateQAgent(CaptureAgent):
     else:
         self.weightPath = 'weights_KATE_defense.json'
 
-
   def registerInitialState(self, gameState):
     self.start = gameState.getAgentPosition(self.index)
     CaptureAgent.registerInitialState(self, gameState)
@@ -122,7 +121,6 @@ class ApproximateQAgent(CaptureAgent):
               return [i for i in range(4) if i != self.index and i % 2 == self.index % 2][0]
 
       return [i for i in team_indices if i != self.index][0]
-
 
   def loadWeights(self):
     """
@@ -175,7 +173,6 @@ class ApproximateQAgent(CaptureAgent):
     finally:
         if os.path.exists(lock_path):
             os.remove(lock_path)
-
 
   def getExplorationBonus(self, state, action):
     """ Adds a small bonus to Q-values for underexplored state-action pairs. """
@@ -351,7 +348,7 @@ class ApproximateQAgent(CaptureAgent):
     CaptureAgent.final(self, state)
 
 class OffensiveAgent(ApproximateQAgent):
-  
+
   def cacheSpecificDistances(self, gameState, myPos):
       foodList = self.getFood(gameState).asList()
       capsules = self.getCapsules(gameState)
@@ -564,7 +561,6 @@ class DefensiveAgent(ApproximateQAgent):
               if not gameState.hasWall(patrol_x, y):
                   self.patrol_points.append((patrol_x, y))
 
-
   def initialize_uniform_belief(self):
       belief = util.Counter()
       if not self.legalPositions: return belief 
@@ -703,7 +699,6 @@ class DefensiveAgent(ApproximateQAgent):
           self.distCache['min_defensive_food_dist'] = min([self.getMazeDistance(myPos, food) for food in self.defensive_food_pos])
       else:
           self.distCache['min_defensive_food_dist'] = float('inf')
-
 
   def getFeatures(self, state, action):
     features = util.Counter()
