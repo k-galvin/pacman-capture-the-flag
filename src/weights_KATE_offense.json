@@ -1,0 +1,14 @@
+{
+    "bias_offense": 0.9629645596736993,
+    "teammate_on_defense": 0.9629645596736993,
+    "distance_to_closest_food_norm": 0.9235116355578101,
+    "num_carrying": 1.0,
+    "is_loaded_invader": 1.0,
+    "distance_to_capsule_norm": 0.9598840130839797,
+    "is_going_to_stop": -0.06821772535372653,
+    "reverse_action": -0.06821772535372653,
+    "ghost_proximity_threat": -0.001970972346052449,
+    "eats_food": 0.09801679146476891,
+    "distance_to_start_carrying_norm": 0.9991284076396203,
+    "scared_ghost_proximity_norm": 0.9937822170022034
+}

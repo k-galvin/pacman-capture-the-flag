@@ -1,0 +1,19 @@
+{
+    "is_going_to_stop": -0.4538451614502619,
+    "reverse_action": -0.4538451614502619,
+    "teammate_is_pacman": 0.17896399556393125,
+    "num_invaders": 1.0,
+    "is_scared": -0.5684730610876941,
+    "bias_defense": 1.0,
+    "teammate_distance_norm": 1.0,
+    "is_ghost": 1.0,
+    "distance_to_defensive_food_norm": 1.0,
+    "distance_to_patrol_point_scaled": 1.0,
+    "chase_maze_dist": 1.0,
+    "chase_manhattan_dist": 1.0,
+    "filter_scaled": 1.0,
+    "invader_proximity_filter": 1.0,
+    "at_patrol_bottleneck": 1.0,
+    "captures_invader": 1.0,
+    "post_capture_reset": 1.0
+}
